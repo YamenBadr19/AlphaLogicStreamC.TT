@@ -1,17 +1,17 @@
 """
 market_data_feed.py — Live XAUUSD Market Data Feed
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Fetches live Gold (GC=F Gold Futures) data via yfinance every 60 seconds.
 Exposes MarketSnapshot consumed by MarketAnalyzer and TelegramListener.
 
-Indicators computed here (fed into all 5 analysis filters):
+Indicators:
   - Previous day OHLC → Pivot Point calculation
-  - RSI(14) Wilder    → RSI Momentum filter
-  - ATR(14)           → Volatility filter
+  - RSI(14) Wilder    → Momentum filter
+  - ATR(14)           → Volatility / trailing stop sizing
   - EMA(50)           → Trend alignment filter
-  - Current price     → Entry sanity check in TelegramListener
+  - Current price     → Entry sanity check
 
-Free source: yfinance / Yahoo Finance — no API key required.
+Updated 2026-06-14: pandas 2.x compatibility fixes
 """
 
 import asyncio
@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional, List
 from datetime import datetime, timezone
+
 import yfinance as yf
 import pandas as pd
 
@@ -112,18 +113,16 @@ class MarketDataFeed:
                 self._snapshot = snap
             logger.info(
                 f"Market updated | Price={snap.current_price} | RSI={snap.rsi_14} | "
-                f"ATR={snap.atr_14} | EMA50={snap.ema_50} | "
-                f"PrevH={snap.prev_high} PrevL={snap.prev_low}"
+                f"ATR={snap.atr_14} | EMA50={snap.ema_50}"
             )
             return True
         except Exception as e:
             logger.error(f"Market data fetch error: {e}", exc_info=True)
             return False
 
-    def _fetch_yfinance(self) -> Optional[pd.DataFrame]:
-        df = yf.Ticker(XAUUSD_TICKER).history(
-            period=f"{HISTORY_DAYS}d", interval="1d", auto_adjust=True
-        )
+    def _fetch_yfinance(self):
+        ticker = yf.Ticker(XAUUSD_TICKER)
+        df = ticker.history(period=f"{HISTORY_DAYS}d", interval="1d", auto_adjust=True)
         return df.dropna() if not df.empty else None
 
     async def run_forever(self):
