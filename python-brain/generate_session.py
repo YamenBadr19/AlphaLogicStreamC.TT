@@ -1,25 +1,19 @@
 """
 generate_session.py — Telegram StringSession Generator
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Run this ONCE on any machine to generate a reusable StringSession string.
-Paste the output string into Replit Secrets as TELEGRAM_STRING_SESSION.
+Run this ONCE on any machine to generate a reusable StringSession.
+Paste the output into Replit Secrets as TELEGRAM_STRING_SESSION.
 
-After that, the main system starts silently with no phone/SMS prompts —
-perfect for cloud deployment (Replit, Railway, Render, VPS).
+Usage (from project root):
+  python python-brain/generate_session.py
 
-Usage:
-  python generate_session.py
-
-Requirements:
-  pip install telethon python-dotenv
-
-The script reads TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_PHONE
-from environment / .env file, or prompts you to enter them if missing.
+Requires: TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_PHONE in env / .env
 """
 
 import asyncio
 import os
 import sys
+from pathlib import Path
 
 try:
     from telethon import TelegramClient
@@ -32,68 +26,57 @@ try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
-    pass  # dotenv optional
+    pass
 
 
-def _prompt(env_key: str, label: str, hidden: bool = False) -> str:
+def _prompt(env_key: str, label: str) -> str:
     val = os.environ.get(env_key, "").strip()
     if val:
-        print(f"  {label}: (loaded from environment)")
+        print(f"  {label}: ✓ (from environment)")
         return val
-    if hidden:
-        import getpass
-        return getpass.getpass(f"  Enter {label}: ").strip()
     return input(f"  Enter {label}: ").strip()
 
 
 async def generate():
     print()
-    print("━" * 55)
+    print("━" * 58)
     print("  Gold Blueprint — Telegram StringSession Generator")
-    print("━" * 55)
+    print("━" * 58)
     print()
-    print("Reading credentials...")
 
     api_id   = int(_prompt("TELEGRAM_API_ID",   "TELEGRAM_API_ID  (integer)"))
     api_hash = _prompt("TELEGRAM_API_HASH",      "TELEGRAM_API_HASH")
     phone    = _prompt("TELEGRAM_PHONE",         "TELEGRAM_PHONE  (e.g. +12025551234)")
-
     print()
-    print("Connecting to Telegram...")
+    print("  Connecting to Telegram...")
 
     async with TelegramClient(StringSession(), api_id, api_hash) as client:
         await client.start(phone=phone)
+        me      = await client.get_me()
+        session = client.session.save()
 
-        me = await client.get_me()
-        session_string = client.session.save()
-
     print()
-    print("━" * 55)
-    print(f"  Authenticated as: {me.first_name} (@{getattr(me, 'username', 'N/A')})")
-    print("━" * 55)
+    print("━" * 58)
+    print(f"  ✅ Authenticated as: {me.first_name} (@{getattr(me,'username','N/A')})")
+    print("━" * 58)
     print()
-    print("  YOUR STRING SESSION (copy the entire line below):")
+    print("  YOUR STRING SESSION — copy everything on the line below:")
     print()
-    print(session_string)
+    print(session)
     print()
-    print("━" * 55)
+    print("━" * 58)
     print("  NEXT STEPS:")
-    print("  1. Copy the string above (the long line between the rules)")
-    print("  2. Go to Replit → Secrets tab → TELEGRAM_STRING_SESSION")
-    print("  3. Paste it as the value")
-    print("  4. Run: python python-brain/main.py")
-    print("  5. No more phone/SMS prompts — fully silent startup")
-    print("━" * 55)
+    print("  1. Copy the long string above")
+    print("  2. Replit → Secrets → TELEGRAM_STRING_SESSION → paste")
+    print("  3. Start the bot: python watchdog.py")
+    print("━" * 58)
     print()
 
-    # Optionally write to a local file for backup
-    out_file = "session_backup.txt"
+    out = Path(__file__).parent.parent / "session_backup.txt"
     try:
-        with open(out_file, "w") as f:
-            f.write(session_string + "\n")
-        print(f"  Session also saved locally to: {out_file}")
-        print("  (Keep this file private — treat it like a password)")
-        print()
+        out.write_text(session)
+        print(f"  Backup saved to: {out.name}")
+        print("  ⚠️  Delete this file after copying to Secrets!")
     except OSError:
         pass
 
