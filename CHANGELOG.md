@@ -3,7 +3,8 @@
 ## v4.0.0 — 2026-06-14
 
 ### Added
-- **`ctrader-open-api` dependency** — Critical missing package now explicitly included
+- **`ctrader-open-api==0.9.2` dependency** — Critical missing package now explicitly included
+  - Latest stable version: 0.9.2 (PyPI max available)
   - Direct TCP+TLS connection to `demo.ctraderapi.com:5035`
   - No cTrader desktop app required for production deployment
   - OAuth2 token auto-refresh via `POST /apps/token`
