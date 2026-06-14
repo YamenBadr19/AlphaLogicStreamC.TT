@@ -1,23 +1,23 @@
 """
 Gold Blueprint Trading System — Python Brain
-Full Stack Entry Point
+Full Stack Entry Point  (v4.0.0)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 Signal flow:
-  Telegram → [signal_queue] → MarketAnalyzer (5 filters + dynamic lot size)
-           → [validated_queue] → ExecutionBridge (TTL check + audit)
-           → MCPExecutor.execute_signal()
-           → cTrader Local MCP Server (http://127.0.0.1:9876/mcp/)
+  Telegram channels → [signal_queue] → MarketAnalyzer (5 filters + dynamic lot)
+                    → [validated_queue] → ExecutionBridge (TTL check + audit)
+                    → CTraderOpenAPI.execute_signal()
+                    → cTrader TCP+TLS (demo.ctraderapi.com:5035)
 
 Coroutines running in parallel (11 total):
-  1.  MarketDataFeed.run_forever()          yfinance Gold data, 60s
+  1.  MarketDataFeed.run_forever()          yfinance XAUUSD data, 60s
   2.  ForexNewsFeed.run_forever()           ForexFactory calendar, 5 min
   3.  TelegramListener.run_with_reconnect() Telegram userbot
   4.  MarketAnalyzer.run()                  5-filter pipeline
-  5.  MCPExecutor.run_forever()             MCP keepalive + health check
+  5.  CTraderOpenAPI.run_forever()          cTrader TCP+TLS executor
   6.  ExecutionBridge.relay_loop()          Execution relay + audit
   7.  BreakEvenMonitor.run_forever()        Tier1/2 SL + trailing stop
-  8.  BalanceManager.run_forever()          MCP balance polling (30s)
+  8.  BalanceManager.run_forever()          Balance polling (30s)
   9.  ControlBot.run_forever()              Telegram control commands
   10. _heartbeat_loop()                     Watchdog liveness signal
   11. _market_data_sync_loop()              Market data → analyzer (5s)
@@ -50,22 +50,15 @@ from signal_queue      import ExecutionBridge
 from balance_manager   import BalanceManager
 from channel_reporter  import ChannelReporter
 from control_bot       import ControlBot
+from ctrader_api       import CTraderOpenAPI
 
-# استخدم cTrader Open API مباشرة إذا كان ACCESS_TOKEN موجوداً
 _USE_OPEN_API = bool(os.environ.get("CTRADER_ACCESS_TOKEN", "").strip())
-if _USE_OPEN_API:
-    from ctrader_api import CTraderOpenAPI
 
-# Heartbeat file — watchdog checks this to detect hung brain
 HEARTBEAT_FILE     = Path("/tmp/gold_blueprint_heartbeat")
-HEARTBEAT_INTERVAL = 30   # seconds
+HEARTBEAT_INTERVAL = 30
 
 
 async def _market_data_sync_loop(market_feed, analyzer):
-    """
-    Every 5 seconds, push the latest MarketDataFeed snapshot into
-    MarketAnalyzer so its filters have current price, RSI, ATR, and pivots.
-    """
     while True:
         snap = market_feed.snapshot
         analyzer.update_market_data({
@@ -82,10 +75,6 @@ async def _market_data_sync_loop(market_feed, analyzer):
 
 
 async def _heartbeat_loop():
-    """
-    Writes a Unix timestamp to HEARTBEAT_FILE every HEARTBEAT_INTERVAL seconds.
-    watchdog.py reads this file — if it goes stale the watchdog restarts the brain.
-    """
     logger.info(f"Heartbeat loop started → {HEARTBEAT_FILE} (every {HEARTBEAT_INTERVAL}s)")
     while True:
         try:
@@ -96,26 +85,27 @@ async def _heartbeat_loop():
 
 
 async def main():
-    # ── Queues ─────────────────────────────────────────
     signal_queue:    asyncio.Queue = asyncio.Queue(maxsize=100)
     news_queue:      asyncio.Queue = asyncio.Queue(maxsize=200)
     validated_queue: asyncio.Queue = asyncio.Queue(maxsize=50)
 
-    # ── Core components ────────────────────────────────
-    market_feed     = MarketDataFeed()
-    news_feed       = ForexNewsFeed()
-    balance_manager = BalanceManager()
+    market_feed      = MarketDataFeed()
+    news_feed        = ForexNewsFeed()
+    balance_manager  = BalanceManager()
     channel_reporter = ChannelReporter()
 
     if _USE_OPEN_API:
-        mcp_executor = CTraderOpenAPI(balance_manager=balance_manager)
-        logger.info("  Executor:  cTrader Open API (مباشر — بدون ngrok)")
+        mcp_executor = CTraderOpenAPI(
+            balance_manager  = balance_manager,
+            channel_reporter = channel_reporter,
+        )
+        executor_label = "cTrader Open API → demo.ctraderapi.com:5035"
     else:
         mcp_executor = MCPExecutor(
             balance_manager  = balance_manager,
             channel_reporter = channel_reporter,
         )
-        logger.info("  Executor:  MCP Local Server")
+        executor_label = "MCP Local Server @ http://127.0.0.1:9876/mcp/"
 
     be_monitor = BreakEvenMonitor(
         market_feed      = market_feed,
@@ -130,7 +120,6 @@ async def main():
         be_monitor   = be_monitor,
     )
 
-    # Wire the shared Telegram client into channel reporter
     channel_reporter.set_client(listener.client)
 
     analyzer = MarketAnalyzer(
@@ -153,32 +142,28 @@ async def main():
         market_feed     = market_feed,
     )
 
-    broker_label = "cTrader Open API → demo.ctraderapi.com:5035" if _USE_OPEN_API else "cTrader MCP @ http://127.0.0.1:9876/mcp/"
     logger.info("=" * 65)
-    logger.info("  GOLD BLUEPRINT TRADING SYSTEM v3.0")
+    logger.info("  GOLD BLUEPRINT TRADING SYSTEM v4.0.0")
     logger.info("  Python Brain — Fully Autonomous Production Stack")
     logger.info("=" * 65)
-    logger.info("  Coroutines: MarketData | NewsCalendar | Telegram")
-    logger.info("             5-Filter Analyzer | Open API Executor")
-    logger.info("             ExecutionBridge | Tier1/2+Trail SL Mgr")
-    logger.info("             BalanceManager | ControlBot | Heartbeat")
-    logger.info(f"  Broker:    {broker_label}")
-    logger.info(f"  Account:   {os.environ.get('CTRADER_ACCOUNT_ID','?')} (Demo)")
+    logger.info(f"  Executor:  {executor_label}")
+    logger.info(f"  Account:   {os.environ.get('CTRADER_ACCOUNT_ID','?')} ({os.environ.get('CTRADER_MODE','demo').upper()})")
+    logger.info("  Filters:   5-filter pipeline (News + Pivot + RSI + Risk + Balance)")
     logger.info("=" * 65)
 
     try:
         await asyncio.gather(
-            market_feed.run_forever(),                       # 1.  Live XAUUSD data
-            news_feed.run_forever(),                         # 2.  ForexFactory calendar
-            listener.run_with_reconnect(),                   # 3.  Telegram userbot
-            analyzer.run(),                                  # 4.  5-filter pipeline
-            mcp_executor.run_forever(),                      # 5.  MCP keepalive
-            bridge.relay_loop(),                             # 6.  Execution relay
-            be_monitor.run_forever(),                        # 7.  Tier1/2 + trailing SL
-            balance_manager.run_forever(),                   # 8.  MCP balance polling
-            control_bot.run_forever(),                       # 9.  Telegram control bot
-            _heartbeat_loop(),                               # 10. Watchdog liveness
-            _market_data_sync_loop(market_feed, analyzer),  # 11. Market data → analyzer
+            market_feed.run_forever(),
+            news_feed.run_forever(),
+            listener.run_with_reconnect(),
+            analyzer.run(),
+            mcp_executor.run_forever(),
+            bridge.relay_loop(),
+            be_monitor.run_forever(),
+            balance_manager.run_forever(),
+            control_bot.run_forever(),
+            _heartbeat_loop(),
+            _market_data_sync_loop(market_feed, analyzer),
         )
     except KeyboardInterrupt:
         logger.info("Shutdown requested")
