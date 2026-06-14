@@ -2,10 +2,12 @@
 news_feed.py — ForexFactory Economic Calendar Auto-Detection
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Polls ForexFactory's public JSON endpoint every 5 minutes.
-Automatically activates News_Mode (0.01 lot cap) when a High-impact
-USD event is within ±30 minutes.
+Activates News_Mode (0.01 lot cap) when a High-impact USD event
+is within ±30 minutes.
 
 No API key required.
+
+Updated 2026-06-14: improved datetime parsing for edge cases
 """
 
 import asyncio
@@ -43,11 +45,11 @@ class EconomicEvent:
 
 @dataclass
 class NewsModeStatus:
-    active:           bool             = False
-    triggering_event: Optional[str]    = None
+    active:           bool              = False
+    triggering_event: Optional[str]     = None
     activated_at:     Optional[datetime] = None
     expires_at:       Optional[datetime] = None
-    reason:           str              = ""
+    reason:           str               = ""
 
     def minutes_remaining(self) -> float:
         if not self.active or not self.expires_at:
@@ -55,9 +57,30 @@ class NewsModeStatus:
         return max(0.0, (self.expires_at - datetime.now(timezone.utc)).total_seconds() / 60.0)
 
 
+_DT_FORMATS = [
+    "%Y-%m-%d %I:%M%p",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d",
+]
+
+
+def _parse_event_dt(date_str: str, time_str: str) -> Optional[datetime]:
+    time_str = (time_str or "").strip()
+    if time_str.lower() in ("", "all day", "tentative"):
+        time_str = ""
+    combined = f"{date_str} {time_str}".strip() if time_str else date_str
+    for fmt in _DT_FORMATS:
+        try:
+            return datetime.strptime(combined, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
 class ForexNewsFeed:
     def __init__(self):
-        self._status: NewsModeStatus     = NewsModeStatus()
+        self._status: NewsModeStatus      = NewsModeStatus()
         self._events: List[EconomicEvent] = []
         logger.info("ForexNewsFeed initialized")
 
@@ -67,9 +90,11 @@ class ForexNewsFeed:
 
     async def fetch_calendar(self) -> bool:
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as s:
                 async with s.get(FF_CALENDAR_URL) as resp:
                     if resp.status != 200:
+                        logger.warning(f"ForexFactory returned HTTP {resp.status}")
                         return False
                     raw = await resp.json(content_type=None)
 
@@ -79,21 +104,17 @@ class ForexNewsFeed:
                     continue
                 if item.get("impact", "").capitalize() != HIGH_IMPACT_LEVEL:
                     continue
-                date_str = item.get("date", "")
-                time_str = item.get("time", "")
-                try:
-                    if time_str and time_str.lower() not in ("", "all day", "tentative"):
-                        event_dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %I:%M%p")
-                    else:
-                        event_dt = datetime.strptime(date_str, "%Y-%m-%d")
-                    event_dt = event_dt.replace(tzinfo=timezone.utc)
-                except ValueError:
+                event_dt = _parse_event_dt(
+                    item.get("date", ""),
+                    item.get("time", ""),
+                )
+                if event_dt is None:
                     continue
                 events.append(EconomicEvent(
-                    title=item.get("title", ""),
-                    currency=item.get("country", "").upper(),
-                    impact=HIGH_IMPACT_LEVEL,
-                    event_dt=event_dt,
+                    title    = item.get("title", ""),
+                    currency = item.get("country", "").upper(),
+                    impact   = HIGH_IMPACT_LEVEL,
+                    event_dt = event_dt,
                 ))
 
             self._events = sorted(events, key=lambda e: e.event_dt)
@@ -112,13 +133,17 @@ class ForexNewsFeed:
             ms = ev.minutes_since()
             if 0 <= mu <= NEWS_PRE_WINDOW_MINS:
                 expires = ev.event_dt + timedelta(minutes=NEWS_POST_WINDOW_MINS)
-                status  = NewsModeStatus(True, ev.title, now, expires,
-                                         f"Pre-event: '{ev.title}' in {mu:.0f} min")
+                status  = NewsModeStatus(
+                    True, ev.title, now, expires,
+                    f"Pre-event: '{ev.title}' in {mu:.0f} min",
+                )
                 break
             if 0 <= ms <= NEWS_POST_WINDOW_MINS:
                 expires = ev.event_dt + timedelta(minutes=NEWS_POST_WINDOW_MINS)
-                status  = NewsModeStatus(True, ev.title, ev.event_dt, expires,
-                                         f"Post-event: '{ev.title}' {ms:.0f} min ago")
+                status  = NewsModeStatus(
+                    True, ev.title, ev.event_dt, expires,
+                    f"Post-event: '{ev.title}' {ms:.0f} min ago",
+                )
                 break
 
         if status.active != self._status.active:
