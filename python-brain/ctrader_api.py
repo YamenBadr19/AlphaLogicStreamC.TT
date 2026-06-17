@@ -42,7 +42,9 @@ def _cfg(key: str, default: str = "") -> str:
 
 
 CTRADER_MODE      = _cfg("CTRADER_MODE", "demo").lower()
-CTRADER_HOST      = "demo.ctraderapi.com" if CTRADER_MODE == "demo" else "live.ctraderapi.com"
+ALLOW_LIVE_TRADING = _cfg("ALLOW_LIVE_TRADING", "false").lower() == "true"
+DRY_RUN           = _cfg("DRY_RUN", "false").lower() == "true"
+CTRADER_HOST      = "live.ctraderapi.com" if CTRADER_MODE == "live" else "demo.ctraderapi.com"
 CTRADER_PORT      = 5035
 OAUTH_TOKEN_URL   = "https://connect.spotware.com/apps/token"
 
@@ -183,10 +185,16 @@ class CTraderOpenAPI:
 
         account_id = _cfg("CTRADER_ACCOUNT_ID")
         logger.info(
-            f"CTraderOpenAPI initialized | Mode: {CTRADER_MODE} | "
+            f"CTraderOpenAPI initialized | Mode: {CTRADER_MODE.upper()} | "
             f"Host: {CTRADER_HOST}:{CTRADER_PORT} | "
-            f"Account: {account_id or '(not set)'}"
+            f"Account: {account_id or '(not set)'} | "
+            f"DryRun: {DRY_RUN} | LiveAllowed: {ALLOW_LIVE_TRADING}"
         )
+        if CTRADER_MODE == "live" and not ALLOW_LIVE_TRADING:
+            logger.warning(
+                "LIVE mode requested but ALLOW_LIVE_TRADING is not true. "
+                "Orders will be blocked for safety."
+            )
 
     async def _send(self, proto_msg) -> bool:
         if not self._writer or self._writer.is_closing():
@@ -528,6 +536,22 @@ class CTraderOpenAPI:
         stop_loss   = float(sd.get("stop_loss",   0.0))
         take_profit = float(sd.get("take_profit", 0.0))
 
+        if CTRADER_MODE == "live" and not ALLOW_LIVE_TRADING:
+            logger.error(
+                "❌ Live order blocked. Set ALLOW_LIVE_TRADING=true only after demo testing is approved."
+            )
+            self._rejected += 1
+            return {"mcp": "LIVE_BLOCKED", "live": "LIVE_BLOCKED", "demo": "OA"}
+
+        if DRY_RUN:
+            label = f"DRY-{uuid.uuid4().hex[:8].upper()}"
+            logger.warning(
+                f"🧪 DRY_RUN order skipped | {direction} {lot_size}L XAUUSD | "
+                f"SL={stop_loss:.2f} TP={take_profit:.2f} | label={label}"
+            )
+            self._executed += 1
+            return {"mcp": label, "live": label, "demo": "DRY_RUN"}
+
         if not self._acct_authed:
             logger.error("❌ Cannot execute — account not authenticated")
             self._rejected += 1
@@ -582,12 +606,15 @@ class CTraderOpenAPI:
 
     def stats(self) -> dict:
         return {
-            "mcp_connected":  self._acct_authed,
-            "live_logged_in": self._acct_authed,
-            "demo_logged_in": False,
-            "executed":       self._executed,
-            "rejected":       self._rejected,
-            "open_positions": len(self._positions),
+            "mcp_connected":       self._acct_authed,
+            "live_logged_in":      self._acct_authed and CTRADER_MODE == "live",
+            "demo_logged_in":      self._acct_authed and CTRADER_MODE == "demo",
+            "mode":                CTRADER_MODE,
+            "dry_run":             DRY_RUN,
+            "allow_live_trading":  ALLOW_LIVE_TRADING,
+            "executed":            self._executed,
+            "rejected":            self._rejected,
+            "open_positions":      len(self._positions),
         }
 
     def is_connected(self) -> bool:
