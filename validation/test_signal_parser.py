@@ -75,6 +75,16 @@ class TestSignalParser(unittest.TestCase):
         sig = self._parse(msg)
         self.assertIsNone(sig, "SELL with SL < Entry should be rejected")
 
+    def test_invalid_buy_tp_below_entry(self):
+        msg = "BUY XAUUSD @ 2450, SL: 2440, TP: 2430"
+        sig = self._parse(msg)
+        self.assertIsNone(sig, "BUY with TP < Entry should be rejected")
+
+    def test_invalid_sell_tp_above_entry(self):
+        msg = "SELL XAUUSD @ 2450, SL: 2460, TP: 2470"
+        sig = self._parse(msg)
+        self.assertIsNone(sig, "SELL with TP > Entry should be rejected")
+
     def test_non_xauusd_rejected(self):
         msg = "BUY EURUSD @ 1.0850, SL: 1.0800, TP: 1.0900"
         sig = self._parse(msg)

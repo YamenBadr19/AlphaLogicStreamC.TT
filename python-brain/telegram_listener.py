@@ -54,17 +54,29 @@ class TradingSignal:
     raw_text:         str   = ""
     timestamp:        str   = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
+    @property
+    def confidence_score(self) -> float:
+        """Backward-compatible alias used by validation tests."""
+        return self.confidence
+
     def to_dict(self) -> Dict:
         return asdict(self)
 
     def is_valid(self) -> bool:
-        return (
+        if not (
             self.entry_price > 0 and
             self.stop_loss > 0 and
             self.take_profit > 0 and
             self.entry_price != self.stop_loss and
             self.entry_price != self.take_profit
-        )
+        ):
+            return False
+
+        if self.signal_type == "BUY":
+            return self.stop_loss < self.entry_price < self.take_profit
+        if self.signal_type == "SELL":
+            return self.take_profit < self.entry_price < self.stop_loss
+        return False
 
 
 class SignalParser:
@@ -121,10 +133,32 @@ class SignalParser:
             entry_price    = entry,
             stop_loss      = sl,
             take_profit    = tp,
+            confidence     = cls._confidence(direction, entry, sl, tp),
             source_channel = source_channel,
             raw_text       = text[:500],
         )
         return sig if sig.is_valid() else None
+
+    @classmethod
+    def parse_signal(cls, text: str, source_channel: str = "") -> Optional[TradingSignal]:
+        """Backward-compatible wrapper for older callers/tests."""
+        return cls.parse(text, source_channel=source_channel)
+
+    @staticmethod
+    def _confidence(direction: str, entry: float, sl: float, tp: float) -> float:
+        risk = abs(entry - sl)
+        reward = abs(tp - entry)
+        if risk <= 0:
+            return 0.0
+
+        rr = reward / risk
+        base = min(rr / 3.0, 1.0)
+
+        if direction == "BUY" and sl < entry < tp:
+            return base
+        if direction == "SELL" and tp < entry < sl:
+            return base
+        return 0.0
 
 
 class BreakEvenMonitor:
