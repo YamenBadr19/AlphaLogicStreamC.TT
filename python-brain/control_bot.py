@@ -75,7 +75,12 @@ class ControlBot:
         news   = self._news_feed.status if hasattr(self._news_feed, 'status') else None
         price  = self._market.snapshot.current_price if hasattr(self._market, 'snapshot') else 0
         rsi    = self._market.snapshot.rsi_14 if hasattr(self._market, 'snapshot') else 0
-        mode   = os.environ.get("CTRADER_MODE", "demo").upper()
+        mode   = stats.get("mode", os.environ.get("CTRADER_MODE", "demo")).upper()
+        dry_run = stats.get("dry_run", os.environ.get("DRY_RUN", "false").lower() == "true")
+        live_allowed = stats.get(
+            "allow_live_trading",
+            os.environ.get("ALLOW_LIVE_TRADING", "false").lower() == "true",
+        )
         news_s = f"🔴 ON — {news.reason[:40]}" if (news and news.active) else "🟢 OFF"
         conn   = "🟢 Connected" if stats.get("mcp_connected") else "🔴 Disconnected"
 
@@ -83,6 +88,8 @@ class ControlBot:
             f"📊 **Gold Blueprint v4.0.0**\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🤖 Executor:  {conn} ({mode})\n"
+            f"🛡 Live Allowed: {'YES' if live_allowed else 'NO'}\n"
+            f"🧪 Dry Run:   {'ON' if dry_run else 'OFF'}\n"
             f"💰 Equity:    ${b['equity']:,.2f} (Free: ${b['free_margin']:,.2f})\n"
             f"📈 XAUUSD:   ${price:,.2f}  RSI: {rsi:.1f}\n"
             f"📰 News Mode: {news_s}\n"
