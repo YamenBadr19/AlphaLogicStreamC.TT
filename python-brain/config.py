@@ -78,6 +78,8 @@ CTRADER_ACCOUNT_ID    = _opt("CTRADER_ACCOUNT_ID")
 CTRADER_CLIENT_ID     = _opt("CTRADER_CLIENT_ID")
 CTRADER_CLIENT_SECRET = _opt("CTRADER_CLIENT_SECRET")
 CTRADER_MODE          = _opt("CTRADER_MODE", "demo").lower()
+ALLOW_LIVE_TRADING    = _opt("ALLOW_LIVE_TRADING", "false").lower() == "true"
+DRY_RUN               = _opt("DRY_RUN", "false").lower() == "true"
 
 # ── MCP Server (legacy fallback) ─────────────────────
 MCP_URL = _opt("MCP_URL", "http://127.0.0.1:9876/mcp/")
