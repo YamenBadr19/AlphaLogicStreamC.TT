@@ -298,7 +298,8 @@ class CTraderOpenAPI:
             return False
         res = await self._wait_for(PT_APP_AUTH_RES, timeout=10.0)
         if res is None or res.payloadType == PT_ERROR_RES:
-            logger.error(f"Application auth failed: {res.payload!r if res else 'timeout'}")
+            payload_info = repr(res.payload) if res else 'timeout'
+            logger.error(f"Application auth failed: {payload_info}")
             return False
         logger.info("✅ Application authenticated")
         self._app_authed = True
@@ -316,7 +317,7 @@ class CTraderOpenAPI:
         try:
             account_id = int(account_id_str)
         except ValueError:
-            logger.error(f"Invalid CTRADER_ACCOUNT_ID: {account_id_str!r}")
+            logger.error(f"Invalid CTRADER_ACCOUNT_ID: {repr(account_id_str)}")
             return False
 
         req = ProtoOAAccountAuthReq()
@@ -328,7 +329,8 @@ class CTraderOpenAPI:
             return False
         res = await self._wait_for(PT_ACCT_AUTH_RES, timeout=10.0)
         if res is None or res.payloadType == PT_ERROR_RES:
-            logger.error(f"Account auth failed: {res.payload!r if res else 'timeout'}")
+            acct_payload_info = repr(res.payload) if res else 'timeout'
+            logger.error(f"Account auth failed: {acct_payload_info}")
             return False
         logger.info(f"✅ Account {account_id} authenticated")
         self._acct_authed = True
@@ -377,7 +379,7 @@ class CTraderOpenAPI:
         if found:
             logger.info(f"Symbol {name} → ID {found}")
         else:
-            logger.warning(f"Symbol {name!r} not found in symbol list")
+            logger.warning(f"Symbol {repr(name)} not found in symbol list")
         return found
 
     async def get_account_balance(self) -> Optional[float]:
