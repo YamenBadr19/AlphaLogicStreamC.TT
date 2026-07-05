@@ -151,6 +151,11 @@ async def main():
     logger.info("  Filters:   5-filter pipeline (News + Pivot + RSI + Risk + Balance)")
     logger.info("=" * 65)
 
+    # coroutine #12: token renewal (فقط مع cTrader Open API)
+    extra_coros = []
+    if _USE_OPEN_API and hasattr(mcp_executor, "_token_renewal_loop"):
+        extra_coros.append(mcp_executor._token_renewal_loop())
+
     try:
         await asyncio.gather(
             market_feed.run_forever(),
@@ -164,6 +169,7 @@ async def main():
             control_bot.run_forever(),
             _heartbeat_loop(),
             _market_data_sync_loop(market_feed, analyzer),
+            *extra_coros,
         )
     except KeyboardInterrupt:
         logger.info("Shutdown requested")
