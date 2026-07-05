@@ -31,6 +31,7 @@ TELEGRAM_PHONE          = os.environ.get("TELEGRAM_PHONE",        "")
 TELEGRAM_STRING_SESSION = os.environ.get("TELEGRAM_STRING_SESSION", "")
 SESSION_NAME            = os.environ.get("SESSION_NAME", "gold_blueprint_session")
 SIGNALS_FOLDER_ID       = int(os.environ.get("SIGNALS_FOLDER_ID", "0"))
+NEWS_FOLDER_ID          = int(os.environ.get("NEWS_FOLDER_ID",    "0"))
 
 RECONNECT_BASE   = 15.0
 RECONNECT_MAX    = 300.0
@@ -250,10 +251,12 @@ class TelegramListener:
         self.news_queue   = news_queue
         self.market_feed  = market_feed
         self.be_monitor   = be_monitor
-        self._running     = False
-        self._client      = None
-        self._msg_count   = 0
-        self._sig_count   = 0
+        self._running           = False
+        self._client            = None
+        self._msg_count         = 0
+        self._sig_count         = 0
+        self._signal_peer_ids:  set = set()   # IDs للقنوات في مجلد الإشارات
+        self._news_peer_ids:    set = set()   # IDs للقنوات في مجلد الأخبار
         logger.info("TelegramListener initialized")
         self._init_client()
 
@@ -283,28 +286,93 @@ class TelegramListener:
     def client(self):
         return self._client
 
+    async def _load_folder_peers(self):
+        """
+        يحمّل معرفات القنوات من مجلدَي Signals وNews عبر GetDialogFiltersRequest.
+        إذا لم تكن المجلدات محددة → يستمع لجميع القنوات.
+        """
+        if not (SIGNALS_FOLDER_ID or NEWS_FOLDER_ID):
+            logger.info("لم يُحدَّد SIGNALS_FOLDER_ID/NEWS_FOLDER_ID → الاستماع لجميع القنوات")
+            return
+
+        try:
+            from telethon.tl.functions.messages import GetDialogFiltersRequest
+            result = await self._client(GetDialogFiltersRequest())
+            filters = result.filters if hasattr(result, 'filters') else result
+
+            for f in filters:
+                fid = getattr(f, 'id', None)
+                peers = getattr(f, 'include_peers', [])
+                if fid is None or not peers:
+                    continue
+
+                peer_ids = set()
+                for peer in peers:
+                    pid = (
+                        getattr(peer, 'channel_id', None)
+                        or getattr(peer, 'chat_id', None)
+                        or getattr(peer, 'user_id', None)
+                    )
+                    if pid:
+                        # Telethon يُعيد معرفات القنوات بدون البادئة -100
+                        peer_ids.add(int(pid))
+                        peer_ids.add(-int(f"100{pid}"))  # الشكل المكتمل
+
+                if SIGNALS_FOLDER_ID and fid == SIGNALS_FOLDER_ID:
+                    self._signal_peer_ids = peer_ids
+                    logger.info(f"📂 مجلد Signals (ID={fid}): {len(peer_ids)//2} قناة")
+
+                if NEWS_FOLDER_ID and fid == NEWS_FOLDER_ID:
+                    self._news_peer_ids = peer_ids
+                    logger.info(f"📂 مجلد News (ID={fid}): {len(peer_ids)//2} قناة")
+
+        except Exception as e:
+            logger.warning(f"فشل تحميل فلاتر المجلدات: {e} — سيتم الاستماع لجميع القنوات")
+
+    def _peer_id_from_event(self, event) -> int:
+        """استخراج معرف القناة/المحادثة من الحدث."""
+        peer = event.message.peer_id
+        if hasattr(peer, 'channel_id'):
+            return int(peer.channel_id)
+        if hasattr(peer, 'chat_id'):
+            return int(peer.chat_id)
+        if hasattr(peer, 'user_id'):
+            return int(peer.user_id)
+        return 0
+
     async def _on_message(self, event):
         self._msg_count += 1
         text = event.message.text or ""
         if not text:
             return
 
-        src = str(event.message.peer_id or "")
+        peer_id = self._peer_id_from_event(event)
+
+        # ── فلترة مجلد الإشارات ───────────────────────────────────────────
+        if self._signal_peer_ids:
+            in_signals = (
+                peer_id in self._signal_peer_ids
+                or -int(f"100{peer_id}") in self._signal_peer_ids
+            )
+            if not in_signals:
+                return  # رسالة من قناة غير مُدرجة في مجلد Signals
+
+        src = str(peer_id)
         sig = SignalParser.parse(text, source_channel=src)
         if sig:
             self._sig_count += 1
             logger.info(
-                f"✉️ Signal #{self._sig_count} | {sig.signal_type} @ {sig.entry_price:.2f} "
-                f"| SL={sig.stop_loss:.2f} | TP={sig.take_profit:.2f} | src={src}"
+                f"✉️ إشارة #{self._sig_count} | {sig.signal_type} @ {sig.entry_price:.2f} "
+                f"| SL={sig.stop_loss:.2f} | TP={sig.take_profit:.2f} | قناة={src}"
             )
             try:
                 self.signal_queue.put_nowait(sig)
             except asyncio.QueueFull:
-                logger.warning("signal_queue full — signal discarded")
+                logger.warning("signal_queue ممتلئ — تم تجاهل الإشارة")
 
     async def _start_client(self) -> bool:
         if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
-            logger.error("TELEGRAM_API_ID / TELEGRAM_API_HASH not set")
+            logger.error("TELEGRAM_API_ID / TELEGRAM_API_HASH غير محددان")
             return False
         try:
             from telethon import events
@@ -313,7 +381,11 @@ class TelegramListener:
             else:
                 await self._client.start(phone=TELEGRAM_PHONE)
             me = await self._client.get_me()
-            logger.info(f"✅ Telethon connected as: {me.first_name} (ID={me.id})")
+            logger.info(f"✅ Telethon متصل كـ: {me.first_name} (ID={me.id})")
+
+            # تحميل قنوات المجلدات
+            await self._load_folder_peers()
+
             self._client.add_event_handler(self._on_message, events.NewMessage)
             return True
         except Exception as e:
@@ -328,11 +400,12 @@ class TelegramListener:
                 ok = await self._start_client()
                 if ok:
                     delay = RECONNECT_BASE
-                    logger.info(f"Telethon listening on {SIGNALS_FOLDER_ID or 'ALL'} channels")
+                    sig_label = f"مجلد Signals (ID={SIGNALS_FOLDER_ID})" if SIGNALS_FOLDER_ID else "جميع القنوات"
+                    logger.info(f"Telethon يستمع على: {sig_label}")
                     await self._client.run_until_disconnected()
-                    logger.warning("Telethon disconnected — reconnecting")
+                    logger.warning("Telethon انقطع الاتصال — إعادة المحاولة")
                 else:
-                    logger.warning(f"Telethon start failed — retry in {delay}s")
+                    logger.warning(f"Telethon فشل — إعادة المحاولة خلال {delay}s")
             except Exception as e:
                 logger.error(f"Telethon error: {e}")
             await asyncio.sleep(delay)
