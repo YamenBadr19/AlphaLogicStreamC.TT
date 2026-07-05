@@ -354,31 +354,49 @@ class CTraderOpenAPI:
                 pass
         self._reader = self._writer = None
 
-    async def _get_symbol_id(self, name: str = "XAUUSD") -> Optional[int]:
-        if name in self._symbols:
-            return self._symbols[name]
+    async def _load_all_symbols(self) -> bool:
+        """
+        يجلب قائمة جميع الرموز من cTrader مرة واحدة ويملأ self._symbols.
+        يجب استدعاؤها مرة واحدة فقط بعد المصادقة — تجنّب إرسال طلبين متزامنين
+        لنفس payloadType (2115) لأن self._pending لا يدعم إلا future واحد في الوقت.
+        """
         if not self._acct_authed:
-            return None
+            return False
         account_id = int(_cfg("CTRADER_ACCOUNT_ID", "0"))
         req = ProtoOASymbolsListReq()
         req.ctidTraderAccountId    = account_id
         req.includeArchivedSymbols = False
         if not await self._send(req):
-            return None
-        res = await self._wait_for(PT_SYMBOLS_LIST_RES, timeout=15.0)
+            return False
+        res = await self._wait_for(PT_SYMBOLS_LIST_RES, timeout=20.0)
         if res is None:
-            return None
+            logger.warning("⏱ Symbol list response timed out")
+            return False
         try:
             sym_res = ProtoOASymbolsListRes()
             sym_res.ParseFromString(res.payload)
             for sym in sym_res.symbol:
                 self._symbols[sym.symbolName] = sym.symbolId
+            logger.info(f"✅ رموز محمّلة: {len(self._symbols)} رمز")
+            for key_sym in ("XAUUSD", "BTCUSD", "EURUSD"):
+                sid = self._symbols.get(key_sym)
+                if sid:
+                    logger.info(f"   {key_sym} → ID {sid}")
+            return True
         except Exception as e:
             logger.warning(f"Symbol list parse error: {e}")
+            return False
+
+    async def _get_symbol_id(self, name: str = "XAUUSD") -> Optional[int]:
+        """يُعيد معرف الرمز من الكاش — يُحمّل القائمة إذا كانت فارغة."""
+        if name in self._symbols:
+            return self._symbols[name]
+        if not self._acct_authed:
+            return None
+        # القائمة فارغة → حمّلها الآن
+        await self._load_all_symbols()
         found = self._symbols.get(name)
-        if found:
-            logger.info(f"Symbol {name} → ID {found}")
-        else:
+        if not found:
             logger.warning(f"Symbol {repr(name)} not found in symbol list")
         return found
 
@@ -512,8 +530,7 @@ class CTraderOpenAPI:
             ok = await self._connect()
             if ok:
                 delay = RECONNECT_BASE
-                asyncio.create_task(self._get_symbol_id("XAUUSD"))
-                asyncio.create_task(self._get_symbol_id("BTCUSD"))
+                asyncio.create_task(self._load_all_symbols())
                 asyncio.create_task(self.get_account_balance())
                 while self._running and self._connected:
                     await asyncio.sleep(2)
