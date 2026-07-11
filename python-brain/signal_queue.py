@@ -30,10 +30,11 @@ HTTP_TIMEOUT_SECS   = 3.0
 
 
 class ExecutionBridge:
-    def __init__(self, validated_queue: asyncio.Queue, fix_executor, channel_reporter=None):
+    def __init__(self, validated_queue: asyncio.Queue, fix_executor, channel_reporter=None, be_monitor=None):
         self.validated_queue = validated_queue
         self.fix_executor    = fix_executor
         self._channel        = channel_reporter
+        self._be_monitor     = be_monitor
         self._exec_count     = 0
         self._block_count    = 0
         self._error_count    = 0
@@ -72,19 +73,29 @@ class ExecutionBridge:
                     self._exec_count += 1
                     self._append_audit(signal_dict, status="executed", extra=result)
                     logger.info(
-                        f"[EXEC] {signal_dict.get('signal_type','?')} @ "
+                        f"[EXEC] {signal_dict.get('signal_type','?')} "
+                        f"{signal_dict.get('symbol','?')} @ "
                         f"{signal_dict.get('entry_price','?')} | "
                         f"Lot={signal_dict.get('lot_size','?')} | Result={result}"
                     )
-                    if self._channel:
-                        pos_id = result.get("mcp", result.get("live", "")) if isinstance(result, dict) else ""
-                        asyncio.ensure_future(
-                            self._channel.report_signal(
-                                signal_dict = signal_dict,
-                                cl_ord_id   = pos_id,
-                                source      = "SIGNALS",
+                    if isinstance(result, dict):
+                        pos_id = result.get("position_id")
+                        if pos_id:
+                            signal_dict["position_id"] = str(pos_id)
+                            if self._be_monitor:
+                                try:
+                                    self._be_monitor.register_position(str(pos_id), signal_dict)
+                                except Exception as e:
+                                    logger.debug(f"BE register error: {e}")
+                        if self._channel:
+                            cl_ord_id = result.get("mcp", result.get("live", "")) or ""
+                            asyncio.ensure_future(
+                                self._channel.report_signal(
+                                    signal_dict = signal_dict,
+                                    cl_ord_id   = cl_ord_id,
+                                    source      = signal_dict.get("channel_name", "SIGNALS"),
+                                )
                             )
-                        )
                 except Exception as e:
                     self._error_count += 1
                     self._append_audit(signal_dict, status="execution_error", extra={"error": str(e)})
