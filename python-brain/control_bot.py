@@ -29,6 +29,7 @@ logger = logging.getLogger('control_bot')
 
 TELEGRAM_BOT_TOKEN  = os.environ.get("TELEGRAM_BOT_TOKEN",   "") or os.environ.get("CONTROL_BOT_TOKEN", "")
 CONTROL_CHAT_ID     = os.environ.get("CONTROL_BOT_CHAT_ID",  "") or os.environ.get("CONTROL_CHAT_ID", "")
+TRADING_SYMBOL      = os.environ.get("TRADING_SYMBOL", "XAUUSD")
 BOT_ENABLED         = bool(TELEGRAM_BOT_TOKEN)
 
 
@@ -91,7 +92,7 @@ class ControlBot:
             f"🛡 Live Allowed: {'YES' if live_allowed else 'NO'}\n"
             f"🧪 Dry Run:   {'ON' if dry_run else 'OFF'}\n"
             f"💰 Equity:    ${b['equity']:,.2f} (Free: ${b['free_margin']:,.2f})\n"
-            f"📈 XAUUSD:   ${price:,.2f}  RSI: {rsi:.1f}\n"
+            f"📈 {TRADING_SYMBOL}:   ${price:,.2f}  RSI: {rsi:.1f}\n"
             f"📰 News Mode: {news_s}\n"
             f"⏸ Paused:    {'Yes' if self.is_paused() else 'No'}\n"
             f"⏱ Uptime:    {self._uptime_str()}\n"
@@ -238,7 +239,7 @@ class ControlBot:
                 )
                 try:
                     signal_dict = {
-                        "symbol":      "XAUUSD",
+                        "symbol":      TRADING_SYMBOL,
                         "signal_type": "BUY",
                         "entry_price": entry,
                         "stop_loss":   sl,
@@ -291,7 +292,7 @@ class ControlBot:
                 )
                 try:
                     signal_dict = {
-                        "symbol":      "XAUUSD",
+                        "symbol":      TRADING_SYMBOL,
                         "signal_type": "SELL",
                         "entry_price": entry,
                         "stop_loss":   sl,
@@ -354,7 +355,11 @@ class ControlBot:
                     for p in positions:
                         pid = p.get("positionId")
                         if pid and hasattr(self._executor, "close_position"):
-                            ok = await self._executor.close_position(int(pid))
+                            ok = await self._executor.close_position(
+                                int(pid),
+                                symbol=p.get("symbol"),
+                                volume=int(p.get("volumeUnits", 0)),
+                            )
                             if ok:
                                 closed += 1
                             else:
@@ -363,6 +368,35 @@ class ControlBot:
                         f"✅ تم إغلاق {closed} مركز"
                         + (f"\n❌ فشل {failed} مركز" if failed else "")
                     )
+                except Exception as e:
+                    await update.message.reply_text(f"❌ خطأ: {e}")
+
+            async def cmd_closechannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+                """/closechannel CHANNEL_ID — إغلاق صفقات قناة معينة فقط"""
+                if not await guard(update):
+                    return
+                args = ctx.args or []
+                if not args:
+                    await update.message.reply_text(
+                        "⚠️ الاستخدام: `/closechannel CHANNEL_ID`\n"
+                        "يتم إغلاق جميع صفقات القناة المحددة فقط دون التأثير على باقي القنوات.",
+                        parse_mode="Markdown",
+                    )
+                    return
+                channel_id = args[0]
+                await update.message.reply_text(
+                    f"🔄 جاري إغلاق صفقات القناة `{channel_id}` فقط…",
+                    parse_mode="Markdown",
+                )
+                try:
+                    if hasattr(self._executor, "close_positions_by_channel"):
+                        closed, failed = await self._executor.close_positions_by_channel(channel_id)
+                        await update.message.reply_text(
+                            f"✅ تم إغلاق {closed} صفقة\n"
+                            + (f"❌ فشل {failed} صفقة" if failed else "")
+                        )
+                    else:
+                        await update.message.reply_text("❌ المنفذ الحالي لا يدعم الإغلاق المخصص للقناة")
                 except Exception as e:
                     await update.message.reply_text(f"❌ خطأ: {e}")
 
@@ -413,14 +447,15 @@ class ControlBot:
             app.add_handler(CommandHandler("stats",     cmd_stats))
             app.add_handler(CommandHandler("buy",       cmd_buy))
             app.add_handler(CommandHandler("sell",      cmd_sell))
-            app.add_handler(CommandHandler("close",     cmd_close))
-            app.add_handler(CommandHandler("closeall",  cmd_closeall))
-            app.add_handler(CommandHandler("token",     cmd_token))
+            app.add_handler(CommandHandler("close",       cmd_close))
+            app.add_handler(CommandHandler("closeall",    cmd_closeall))
+            app.add_handler(CommandHandler("closechannel", cmd_closechannel))
+            app.add_handler(CommandHandler("token",       cmd_token))
 
             logger.info(
                 "ControlBot running — commands: "
                 "/status /balance /positions /news /pause /resume /stats "
-                "/buy /sell /close /closeall /token"
+                "/buy /sell /close /closeall /closechannel /token"
             )
             async with app:
                 await app.start()
