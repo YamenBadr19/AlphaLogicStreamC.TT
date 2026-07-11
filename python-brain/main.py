@@ -60,17 +60,20 @@ HEARTBEAT_INTERVAL = 30
 
 async def _market_data_sync_loop(market_feed, analyzer):
     while True:
-        snap = market_feed.snapshot
-        analyzer.update_market_data({
-            'high':          snap.prev_high,
-            'low':           snap.prev_low,
-            'close':         snap.prev_close,
-            'current_price': snap.current_price,
-            'rsi_14':        snap.rsi_14,
-            'atr_14':        snap.atr_14,
-            'ema_50':        snap.ema_50,
-            'close_history': snap.close_history,
-        })
+        # Push per-symbol snapshots into the analyzer's market data map
+        for symbol, snap in market_feed.all_snapshots().items():
+            analyzer.update_market_data({
+                symbol: {
+                    'high':          snap.prev_high,
+                    'low':           snap.prev_low,
+                    'close':         snap.prev_close,
+                    'current_price': snap.current_price,
+                    'rsi_14':        snap.rsi_14,
+                    'atr_14':        snap.atr_14,
+                    'ema_50':        snap.ema_50,
+                    'close_history': snap.close_history,
+                }
+            })
         await asyncio.sleep(5)
 
 
@@ -133,6 +136,7 @@ async def main():
         validated_queue  = validated_queue,
         fix_executor     = mcp_executor,
         channel_reporter = channel_reporter,
+        be_monitor       = be_monitor,
     )
 
     control_bot = ControlBot(
