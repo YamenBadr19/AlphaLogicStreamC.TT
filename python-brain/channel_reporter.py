@@ -22,10 +22,13 @@ from typing import Optional, Dict
 logger = logging.getLogger('channel')
 
 PRIVATE_CHANNEL_ID = int(
-    os.environ.get("PRIVATE_CHANNEL_ID", "0") or
-    os.environ.get("REPORTER_CHAT_ID", "0")
+    os.environ.get("PRIVATE_CHANNEL_ID") or
+    os.environ.get("REPORTER_CHAT_ID") or
+    os.environ.get("TEST_CHANNEL_ID") or
+    "0"
 )
 REPORTING_ENABLED = PRIVATE_CHANNEL_ID != 0
+TRADING_SYMBOL = os.environ.get("TRADING_SYMBOL", "XAUUSD")
 
 
 class ChannelReporter:
@@ -118,20 +121,27 @@ class ChannelReporter:
 
     @staticmethod
     def _format_card(sig: dict, position_id: str, source: str, status: str) -> str:
-        direction = sig.get("signal_type", "?")
-        entry     = float(sig.get("entry_price", 0))
-        sl        = float(sig.get("stop_loss",   0))
-        tp        = float(sig.get("take_profit", 0))
-        lot       = sig.get("lot_size", "?")
-        conf      = sig.get("confluence_level", 0)
-        ts        = sig.get("timestamp", "")[:19].replace("T", " ")
-        arrow     = "🟢 BUY" if direction == "BUY" else "🔴 SELL"
-        pid_line  = f"\n📌 Position ID: `{position_id}`" if position_id else ""
+        direction    = sig.get("signal_type", "?")
+        symbol       = sig.get("symbol", TRADING_SYMBOL)
+        entry        = float(sig.get("entry_price", 0))
+        sl           = float(sig.get("stop_loss",   0))
+        tp           = float(sig.get("take_profit", 0))
+        lot          = sig.get("lot_size", "?")
+        conf         = sig.get("confluence_level", 0)
+        channel_name = sig.get("channel_name", "")
+        admin_name   = sig.get("admin_name", "")
+        channel_id   = sig.get("source_channel", "")
+        ts           = sig.get("timestamp", "")[:19].replace("T", " ")
+        arrow        = "🟢 BUY" if direction == "BUY" else "🔴 SELL"
+        pid_line     = f"\n📌 Position ID: `{position_id}`" if position_id else ""
+        source_name  = f"{channel_name} ({channel_id})" if channel_name else source
+        admin_line   = f"👤 Admin: {admin_name}\n" if admin_name else ""
 
         return (
-            f"**Gold Blueprint — {arrow} XAUUSD**\n"
+            f"**Gold Blueprint — {arrow} {symbol}**\n"
             f"{'━' * 32}\n"
-            f"📥 Source: {source}\n"
+            f"📥 Source: {source_name}\n"
+            f"{admin_line}"
             f"💰 Entry:  `{entry:.2f}`\n"
             f"🛡  SL:    `{sl:.2f}`\n"
             f"🎯 TP:    `{tp:.2f}`\n"
