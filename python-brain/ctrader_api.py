@@ -44,6 +44,7 @@ def _cfg(key: str, default: str = "") -> str:
 CTRADER_MODE      = _cfg("CTRADER_MODE", "demo").lower()
 ALLOW_LIVE_TRADING = _cfg("ALLOW_LIVE_TRADING", "false").lower() == "true"
 DRY_RUN           = _cfg("DRY_RUN", "false").lower() == "true"
+TRADING_SYMBOL    = _cfg("TRADING_SYMBOL", "XAUUSD")
 CTRADER_HOST      = "live.ctraderapi.com" if CTRADER_MODE == "live" else "demo.ctraderapi.com"
 CTRADER_PORT      = 5035
 OAUTH_TOKEN_URL   = "https://connect.spotware.com/apps/token"
@@ -71,13 +72,18 @@ try:
             ProtoOAAccountAuthReq,
             ProtoOAAccountAuthRes,
             ProtoOANewOrderReq,
+            ProtoOAClosePositionReq,
             ProtoOASymbolsListReq,
             ProtoOASymbolsListRes,
+            ProtoOASymbolByIdReq,
+            ProtoOASymbolByIdRes,
             ProtoOATraderReq,
             ProtoOATraderRes,
             ProtoOAGetAccountListByAccessTokenReq,
             ProtoOAReconcileReq,
             ProtoOAReconcileRes,
+            ProtoOAExecutionEvent,
+            ProtoOAOrderErrorEvent,
         )
         from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
             ProtoOAOrderType,
@@ -94,8 +100,11 @@ PT_ACCT_AUTH_RES    = 2103
 PT_ERROR_RES        = 50
 PT_HEARTBEAT        = 51
 PT_SYMBOLS_LIST_RES = 2115
+PT_SYMBOL_BY_ID_RES = 2117
 PT_TRADER_RES       = 2122
-PT_ORDER_RES        = 2107   # ProtoOAExecutionEvent
+PT_ORDER_RES        = 2126   # ProtoOAExecutionEvent (also used for close responses)
+PT_ORDER_ERROR_RES  = 2132   # ProtoOAOrderErrorEvent
+PT_CLOSE_POSITION_RES = 2126   # ProtoOAExecutionEvent
 PT_RECONCILE_RES    = 2125
 
 
@@ -176,8 +185,9 @@ class CTraderOpenAPI:
 
         self._token:   Optional[TokenState] = None
         self._tasks:   List[asyncio.Task]   = []
-        self._symbols: Dict[str, int]       = {}
+        self._symbols: Dict[str, dict]      = {}
         self._positions: Dict[str, dict]    = {}
+        self._position_meta: Dict[str, dict] = {}   # positionId -> {channel_id, channel_name, admin_name, signal_id}
         self._executed = 0
         self._rejected = 0
         self._pending: Dict[int, asyncio.Future] = {}
@@ -239,7 +249,7 @@ class CTraderOpenAPI:
         if fut and not fut.done():
             fut.set_result(msg)
 
-        if pt == PT_ERROR_RES:
+        if pt in (PT_ERROR_RES, PT_ORDER_ERROR_RES):
             for key, fut in list(self._pending.items()):
                 if not fut.done():
                     fut.set_result(msg)
@@ -356,9 +366,8 @@ class CTraderOpenAPI:
 
     async def _load_all_symbols(self) -> bool:
         """
-        يجلب قائمة جميع الرموز من cTrader مرة واحدة ويملأ self._symbols.
-        يجب استدعاؤها مرة واحدة فقط بعد المصادقة — تجنّب إرسال طلبين متزامنين
-        لنفس payloadType (2115) لأن self._pending لا يدعم إلا future واحد في الوقت.
+        يجلب قائمة جميع الرموز من cTrader مرة واحدة ويملأ self._symbols بالمعرفات فقط.
+        التفاصيل الكاملة (lotSize, volume limits) تُجلب لاحقاً عبر _fetch_symbol_details.
         """
         if not self._acct_authed:
             return False
@@ -376,29 +385,167 @@ class CTraderOpenAPI:
             sym_res = ProtoOASymbolsListRes()
             sym_res.ParseFromString(res.payload)
             for sym in sym_res.symbol:
-                self._symbols[sym.symbolName] = sym.symbolId
+                self._symbols[sym.symbolName] = {
+                    "id": sym.symbolId,
+                    # details will be filled on demand by _fetch_symbol_details
+                    "lotSize": None,
+                    "minVolume": None,
+                    "maxVolume": None,
+                    "stepVolume": None,
+                }
             logger.info(f"✅ رموز محمّلة: {len(self._symbols)} رمز")
-            for key_sym in ("XAUUSD", "BTCUSD", "EURUSD"):
-                sid = self._symbols.get(key_sym)
-                if sid:
-                    logger.info(f"   {key_sym} → ID {sid}")
+            for key_sym in (TRADING_SYMBOL, "BTCUSD", "EURUSD"):
+                info = self._symbols.get(key_sym)
+                if info:
+                    logger.info(f"   {key_sym} → ID {info['id']}")
             return True
         except Exception as e:
             logger.warning(f"Symbol list parse error: {e}")
             return False
 
-    async def _get_symbol_id(self, name: str = "XAUUSD") -> Optional[int]:
-        """يُعيد معرف الرمز من الكاش — يُحمّل القائمة إذا كانت فارغة."""
-        if name in self._symbols:
-            return self._symbols[name]
+    async def _fetch_symbol_details(self, name: str) -> Optional[dict]:
+        """Fetch full symbol details (lotSize, min/max/step volume) by symbol ID."""
+        cached = self._symbols.get(name)
+        if not cached:
+            return None
+        if cached.get("lotSize") is not None:
+            return cached
         if not self._acct_authed:
             return None
-        # القائمة فارغة → حمّلها الآن
-        await self._load_all_symbols()
-        found = self._symbols.get(name)
-        if not found:
+        account_id = int(_cfg("CTRADER_ACCOUNT_ID", "0"))
+        symbol_id = cached["id"]
+        req = ProtoOASymbolByIdReq()
+        req.ctidTraderAccountId = account_id
+        req.symbolId.append(symbol_id)
+        if not await self._send(req):
+            return None
+        res = await self._wait_for(PT_SYMBOL_BY_ID_RES, timeout=10.0)
+        if res is None:
+            logger.warning(f"⏱ Symbol details response timed out for {name}")
+            return None
+        try:
+            by_id_res = ProtoOASymbolByIdRes()
+            by_id_res.ParseFromString(res.payload)
+            for sym in by_id_res.symbol:
+                if sym.symbolId == symbol_id:
+                    cached.update({
+                        "lotSize": sym.lotSize,
+                        "minVolume": sym.minVolume,
+                        "maxVolume": sym.maxVolume,
+                        "stepVolume": sym.stepVolume,
+                        "digits": sym.digits,
+                    })
+                    self._symbols[name] = cached
+                    return cached
+            return None
+        except Exception as e:
+            logger.warning(f"Symbol details parse error for {name}: {e}")
+            return None
+
+    async def _get_symbol_info(self, name: str = "XAUUSD") -> Optional[dict]:
+        """يُعيد معلومات الرمز من الكاش — يُحمّل القائمة إذا كانت فارغة."""
+        if name not in self._symbols:
+            if not self._acct_authed:
+                return None
+            await self._load_all_symbols()
+        cached = self._symbols.get(name)
+        if not cached:
             logger.warning(f"Symbol {repr(name)} not found in symbol list")
-        return found
+            return None
+        if cached.get("lotSize") is None:
+            await self._fetch_symbol_details(name)
+        return self._symbols.get(name)
+
+    async def _get_symbol_id(self, name: str = "XAUUSD") -> Optional[int]:
+        """Legacy helper returning only the symbol ID."""
+        info = await self._get_symbol_info(name)
+        return info.get("id") if info else None
+
+    def _symbol_name_by_id(self, symbol_id: int) -> Optional[str]:
+        for name, info in self._symbols.items():
+            if info.get("id") == symbol_id:
+                return name
+        return None
+
+    async def close_position(self, position_id: int, symbol: str = None, volume: int = None) -> bool:
+        """Close a specific cTrader position by ID."""
+        if not self._acct_authed:
+            logger.warning(f"Cannot close position {position_id} — not authenticated")
+            return False
+        try:
+            account_id = int(_cfg("CTRADER_ACCOUNT_ID", "0"))
+            if not symbol:
+                positions = await self.get_positions()
+                for p in positions:
+                    if int(p.get("positionId", 0)) == position_id:
+                        symbol = p.get("symbol")
+                        break
+            if not symbol:
+                logger.warning(f"Cannot close position {position_id} — unknown symbol")
+                return False
+            sym_info = await self._get_symbol_info(symbol)
+            if not sym_info:
+                logger.warning(f"Cannot close position {position_id} — symbol info unknown for {symbol}")
+                return False
+            if volume is None:
+                # Find current volume from position list
+                positions = await self.get_positions()
+                for p in positions:
+                    if int(p.get("positionId", 0)) == position_id:
+                        volume = int(p.get("volumeUnits", 0))
+                        break
+            if not volume:
+                logger.warning(f"Cannot close position {position_id} — unknown volume")
+                return False
+
+            req = ProtoOAClosePositionReq()
+            req.ctidTraderAccountId = account_id
+            req.positionId = position_id
+            req.volume = volume
+            logger.info(f"📤 Close position {position_id} | {symbol} | volume={volume}")
+            if not await self._send(req):
+                return False
+            res = await self._wait_for(PT_CLOSE_POSITION_RES, timeout=15.0)
+            if res is None:
+                logger.warning(f"⚠️ No close confirmation for position {position_id} within 15s")
+                return False
+            if res.payloadType in (PT_ERROR_RES, PT_ORDER_ERROR_RES):
+                try:
+                    err = ProtoOAOrderErrorEvent()
+                    err.ParseFromString(res.payload)
+                    logger.error(f"❌ Close position {position_id} rejected | errorCode={err.errorCode} | {err.description}")
+                except Exception as e:
+                    logger.error(f"❌ Close position {position_id} rejected | parse error: {e}")
+                return False
+            try:
+                exe = ProtoOAExecutionEvent()
+                exe.ParseFromString(res.payload)
+                logger.info(f"✅ Position {position_id} closed | executionType={exe.executionType}")
+            except Exception as e:
+                logger.info(f"✅ Position {position_id} close response received | payloadType={res.payloadType} | parse error: {e}")
+            return True
+        except Exception as e:
+            logger.error(f"close_position error: {e}", exc_info=True)
+            return False
+
+    async def close_positions_by_channel(self, channel_id: str) -> tuple[int, int]:
+        """Close all open positions originated from a specific Telegram channel."""
+        closed = 0
+        failed = 0
+        positions = await self.get_positions()
+        for p in positions:
+            meta = self._position_meta.get(str(p.get("positionId")), {})
+            if meta.get("channel_id") == str(channel_id):
+                ok = await self.close_position(
+                    int(p["positionId"]),
+                    symbol=p.get("symbol"),
+                    volume=int(p.get("volumeUnits", 0)),
+                )
+                if ok:
+                    closed += 1
+                else:
+                    failed += 1
+        return closed, failed
 
     async def get_account_balance(self) -> Optional[float]:
         """Fetch live balance via ProtoOATraderReq."""
@@ -424,7 +571,7 @@ class CTraderOpenAPI:
             return None
 
     async def get_positions(self) -> list:
-        """Return open positions list."""
+        """Return open positions list with full SL/TP prices (not divided by 100000)."""
         if not self._acct_authed:
             return []
         try:
@@ -440,14 +587,19 @@ class CTraderOpenAPI:
             rec.ParseFromString(res.payload)
             positions = []
             for pos in rec.position:
+                sym_id = pos.tradeData.symbolId
+                sym_name = self._symbol_name_by_id(sym_id) or ""
                 positions.append({
                     "positionId":   str(pos.positionId),
-                    "symbolId":     pos.tradeData.symbolId,
+                    "symbolId":     sym_id,
+                    "symbol":       sym_name,
                     "volume":       pos.tradeData.volume / 100.0,
+                    "volumeUnits":  pos.tradeData.volume,
                     "tradeType":    "BUY" if pos.tradeData.tradeSide == 1 else "SELL",
                     "entryPrice":   pos.price,
-                    "stopLoss":     pos.stopLoss / 100000.0 if pos.stopLoss else 0,
-                    "takeProfit":   pos.takeProfit / 100000.0 if pos.takeProfit else 0,
+                    "stopLoss":     pos.stopLoss if pos.stopLoss else 0,
+                    "takeProfit":   pos.takeProfit if pos.takeProfit else 0,
+                    **self._position_meta.get(str(pos.positionId), {}),
                 })
             return positions
         except Exception as e:
@@ -544,16 +696,21 @@ class CTraderOpenAPI:
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX)
 
-    async def execute_signal(self, signal) -> bool:
+    async def execute_signal(self, signal) -> dict:
         if hasattr(signal, 'to_dict'):
             sd = signal.to_dict()
         else:
             sd = dict(signal)
 
         direction   = str(sd.get("signal_type", "BUY")).upper()
+        symbol      = str(sd.get("symbol", TRADING_SYMBOL)).upper()
         lot_size    = float(sd.get("lot_size",    0.01))
         stop_loss   = float(sd.get("stop_loss",   0.0))
         take_profit = float(sd.get("take_profit", 0.0))
+
+        channel_id   = str(sd.get("source_channel", ""))
+        channel_name = str(sd.get("channel_name", ""))
+        admin_name   = str(sd.get("admin_name", ""))
 
         if CTRADER_MODE == "live" and not ALLOW_LIVE_TRADING:
             logger.error(
@@ -565,7 +722,7 @@ class CTraderOpenAPI:
         if DRY_RUN:
             label = f"DRY-{uuid.uuid4().hex[:8].upper()}"
             logger.warning(
-                f"🧪 DRY_RUN order skipped | {direction} {lot_size}L XAUUSD | "
+                f"🧪 DRY_RUN order skipped | {direction} {lot_size}L {symbol} | "
                 f"SL={stop_loss:.2f} TP={take_profit:.2f} | label={label}"
             )
             self._executed += 1
@@ -574,16 +731,41 @@ class CTraderOpenAPI:
         if not self._acct_authed:
             logger.error("❌ Cannot execute — account not authenticated")
             self._rejected += 1
-            return False
+            return {"mcp": "NOT_AUTHED", "live": "NOT_AUTHED", "demo": "OA"}
 
         account_id = int(_cfg("CTRADER_ACCOUNT_ID", "0"))
-        symbol_id  = await self._get_symbol_id("XAUUSD")
-        if not symbol_id:
-            logger.error("❌ Cannot execute — XAUUSD symbol ID unknown")
+        sym_info = await self._get_symbol_info(symbol)
+        if not sym_info:
+            logger.error(f"❌ Cannot execute — {symbol} symbol info unknown")
             self._rejected += 1
-            return False
+            return {"mcp": "SYMBOL_UNKNOWN", "live": "SYMBOL_UNKNOWN", "demo": "OA"}
 
-        volume = int(lot_size * 100_000)
+        symbol_id = sym_info["id"]
+        lot_size_units = sym_info.get("lotSize")
+        min_volume = sym_info.get("minVolume")
+        max_volume = sym_info.get("maxVolume")
+        step_volume = sym_info.get("stepVolume") or 1
+        digits = sym_info.get("digits", 2)
+
+        if not lot_size_units or min_volume is None or max_volume is None:
+            logger.error(
+                f"❌ Cannot execute — incomplete symbol details for {symbol} "
+                f"(lotSize={lot_size_units} min={min_volume} max={max_volume})"
+            )
+            self._rejected += 1
+            return {"mcp": "SYMBOL_INCOMPLETE", "live": "SYMBOL_INCOMPLETE", "demo": "OA"}
+
+        # cTrader volume is in units = lots * lotSize
+        raw_volume = int(round(lot_size * lot_size_units))
+        volume = max(min_volume, min(raw_volume, max_volume))
+        volume = (volume // step_volume) * step_volume
+        if volume < min_volume:
+            logger.error(
+                f"❌ Cannot execute — calculated volume {volume} below min {min_volume} "
+                f"for {symbol}"
+            )
+            self._rejected += 1
+            return {"mcp": "VOLUME_TOO_LOW", "live": "VOLUME_TOO_LOW", "demo": "OA"}
 
         req = ProtoOANewOrderReq()
         req.ctidTraderAccountId = account_id
@@ -592,14 +774,15 @@ class CTraderOpenAPI:
         req.tradeSide           = ProtoOATradeSide.Value(direction)
         req.volume              = volume
         if stop_loss:
-            req.stopLoss   = round(stop_loss, 2)
+            req.stopLoss   = round(stop_loss, digits)
         if take_profit:
-            req.takeProfit = round(take_profit, 2)
+            req.takeProfit = round(take_profit, digits)
         req.label = f"GB-{uuid.uuid4().hex[:8].upper()}"
 
         logger.info(
-            f"📤 Order | {direction} {lot_size}L XAUUSD | "
-            f"SL={stop_loss:.2f} TP={take_profit:.2f} | label={req.label}"
+            f"📤 Order | {direction} {lot_size}L {symbol} | "
+            f"volume={volume} lotSize={lot_size_units} digits={digits} | "
+            f"SL={stop_loss:.{digits}f} TP={take_profit:.{digits}f} | label={req.label}"
         )
 
         label = req.label
@@ -608,20 +791,61 @@ class CTraderOpenAPI:
             self._rejected += 1
             return {"mcp": "SEND_FAILED", "live": "SEND_FAILED", "demo": "OA"}
 
-        res = await self._wait_for(PT_ORDER_RES, timeout=10.0)
+        res = await self._wait_for(PT_ORDER_RES, timeout=15.0)
         if res is None:
-            logger.warning("⚠️ No execution event in 10s — order may have gone through")
+            logger.warning("⚠️ No execution event in 15s — order may have gone through")
             self._executed += 1
             return {"mcp": label, "live": label, "demo": "OA"}
 
-        if res.payloadType == PT_ERROR_RES:
-            logger.error(f"❌ Order rejected by server")
+        if res.payloadType in (PT_ERROR_RES, PT_ORDER_ERROR_RES):
+            try:
+                err = ProtoOAOrderErrorEvent()
+                err.ParseFromString(res.payload)
+                logger.error(
+                    f"❌ Order rejected by server | errorCode={err.errorCode} | "
+                    f"description={err.description} | orderId={err.orderId}"
+                )
+            except Exception as e:
+                logger.error(f"❌ Order rejected by server | parse error: {e}")
             self._rejected += 1
             return {"mcp": "REJECTED", "live": "REJECTED", "demo": "OA"}
 
+        pos_id = None
+        order_id = None
+        deal_id = None
+        try:
+            exe = ProtoOAExecutionEvent()
+            exe.ParseFromString(res.payload)
+            if exe.HasField("position"):
+                pos_id = exe.position.positionId
+            if exe.HasField("order"):
+                order_id = exe.order.orderId
+            if exe.HasField("deal"):
+                deal_id = exe.deal.dealId
+            logger.info(
+                f"✅ Order executed | executionType={exe.executionType} "
+                f"positionId={pos_id} orderId={order_id} dealId={deal_id}"
+            )
+        except Exception as e:
+            logger.info(f"✅ Order executed | payloadType={res.payloadType} | parse error: {e}")
+
+        # Store attribution metadata so scoped close can find this position later
+        if pos_id:
+            self._position_meta[str(pos_id)] = {
+                "signal_id":  label,
+                "channel_id": channel_id,
+                "channel_name": channel_name,
+                "admin_name": admin_name,
+                "symbol": symbol,
+            }
+            if self.channel_reporter:
+                try:
+                    self.channel_reporter.register_position_id(label, str(pos_id))
+                except Exception as e:
+                    logger.debug(f"register_position_id error: {e}")
+
         self._executed += 1
-        logger.info(f"✅ Order executed | payloadType={res.payloadType}")
-        return {"mcp": label, "live": label, "demo": "OA"}
+        return {"mcp": label, "live": label, "demo": "OA", "position_id": pos_id}
 
     def stats(self) -> dict:
         return {
