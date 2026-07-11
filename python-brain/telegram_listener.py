@@ -37,7 +37,8 @@ RECONNECT_BASE   = 15.0
 RECONNECT_MAX    = 300.0
 BE_CHECK_SECS    = 30.0
 
-XAUUSD_KEYWORDS  = ("xauusd", "gold", "au", "xau/usd")
+TRADING_SYMBOL   = os.environ.get("TRADING_SYMBOL", "XAUUSD")
+TRADING_KEYWORDS = (TRADING_SYMBOL.lower(), "xauusd", "gold", "au", "xau/usd", "btc", "btcusd", "bitcoin", "btc/usd")
 BUY_KEYWORDS     = ("buy", "long", "bull", "comprar")
 SELL_KEYWORDS    = ("sell", "short", "bear", "vender")
 
@@ -45,13 +46,16 @@ SELL_KEYWORDS    = ("sell", "short", "bear", "vender")
 @dataclass
 class TradingSignal:
     signal_type:      str   = "BUY"
+    symbol:           str   = "XAUUSD"
     entry_price:      float = 0.0
     stop_loss:        float = 0.0
     take_profit:      float = 0.0
     lot_size:         float = 0.01
     confidence:       float = 0.0
     confluence_level: int   = 0
-    source_channel:   str   = ""
+    source_channel:   str   = ""      # channel ID or peer id
+    channel_name:     str   = ""      # human-readable channel name
+    admin_name:       str   = ""      # admin/sender display name
     raw_text:         str   = ""
     timestamp:        str   = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -79,6 +83,11 @@ class TradingSignal:
             return self.take_profit < self.entry_price < self.stop_loss
         return False
 
+    def rr_ratio(self) -> float:
+        profit_dist = abs(self.take_profit - self.entry_price)
+        loss_dist = abs(self.entry_price - self.stop_loss)
+        return round(profit_dist / loss_dist, 2) if loss_dist > 0 else 0.0
+
 
 class SignalParser:
     """Regex-based parser for XAUUSD trading signals."""
@@ -91,9 +100,19 @@ class SignalParser:
     }
 
     @classmethod
+    def _detect_symbol(cls, text: str) -> str:
+        t = text.lower()
+        if any(kw in t for kw in ("btc", "btcusd", "bitcoin", "btc/usd")):
+            return "BTCUSD"
+        if any(kw in t for kw in ("xauusd", "gold", "au", "xau/usd", "gc=f")):
+            return "XAUUSD"
+        return "XAUUSD"
+
+    @classmethod
     def parse(cls, text: str, source_channel: str = "") -> Optional[TradingSignal]:
         t = text.lower()
-        if not any(kw in t for kw in XAUUSD_KEYWORDS):
+        symbol = cls._detect_symbol(text)
+        if not any(kw in t for kw in TRADING_KEYWORDS):
             return None
 
         direction: Optional[str] = None
@@ -120,7 +139,7 @@ class SignalParser:
         if entry is None:
             lines = [l.strip() for l in text.splitlines() if l.strip()]
             for i, line in enumerate(lines):
-                if re.search(r"xauusd|gold", line, re.I) and i + 1 < len(lines):
+                if re.search(r"xauusd|gold|btc|btcusd|bitcoin", line, re.I) and i + 1 < len(lines):
                     try:
                         entry = float(re.sub(r"[^\d.]", "", lines[i + 1]))
                     except ValueError:
@@ -131,6 +150,7 @@ class SignalParser:
 
         sig = TradingSignal(
             signal_type    = direction,
+            symbol         = symbol,
             entry_price    = entry,
             stop_loss      = sl,
             take_profit    = tp,
@@ -181,7 +201,7 @@ class BreakEvenMonitor:
     def register_position(self, pos_id: str, signal_dict: dict):
         self._positions[pos_id] = signal_dict.copy()
         self._tiers[pos_id]     = set()
-        logger.info(f"[BE] Registered position {pos_id}")
+        logger.info(f"[BE] Registered position {pos_id} ({signal_dict.get('symbol', 'XAUUSD')})")
 
     def unregister_position(self, pos_id: str):
         self._positions.pop(pos_id, None)
@@ -189,6 +209,7 @@ class BreakEvenMonitor:
 
     async def _check_position(self, pos_id: str, sig: dict, current_price: float):
         direction  = sig.get("signal_type", "BUY")
+        symbol     = sig.get("symbol", "XAUUSD")
         entry      = float(sig.get("entry_price", 0))
         sl         = float(sig.get("stop_loss",   0))
         tp1        = float(sig.get("take_profit", 0))
@@ -229,11 +250,13 @@ class BreakEvenMonitor:
             await asyncio.sleep(BE_CHECK_SECS)
             if not self._positions:
                 continue
-            current_price = self._feed.snapshot.current_price
-            if not current_price:
-                continue
             for pos_id, sig in list(self._positions.items()):
                 try:
+                    symbol = sig.get("symbol", "XAUUSD")
+                    snap = self._feed.snapshot_for(symbol)
+                    current_price = snap.current_price
+                    if not current_price:
+                        continue
                     await self._check_position(pos_id, sig, current_price)
                 except Exception as e:
                     logger.error(f"[BE] Error checking {pos_id}: {e}")
@@ -357,13 +380,32 @@ class TelegramListener:
             if not in_signals:
                 return  # رسالة من قناة غير مُدرجة في مجلد Signals
 
+        # ── جلب اسم القناة واسم المشرف/المرسل ──────────────────────────────
+        channel_name = ""
+        admin_name   = ""
+        try:
+            chat = await event.get_chat()
+            if chat:
+                channel_name = getattr(chat, "title", "") or getattr(chat, "username", "") or str(peer_id)
+            sender = await event.get_sender()
+            if sender:
+                first = getattr(sender, "first_name", "") or ""
+                last  = getattr(sender, "last_name", "") or ""
+                uname = getattr(sender, "username", "") or ""
+                admin_name = f"{first} {last}".strip() or uname or str(getattr(sender, "id", ""))
+        except Exception:
+            pass
+
         src = str(peer_id)
         sig = SignalParser.parse(text, source_channel=src)
         if sig:
+            sig.channel_name = channel_name
+            sig.admin_name   = admin_name
             self._sig_count += 1
             logger.info(
-                f"✉️ إشارة #{self._sig_count} | {sig.signal_type} @ {sig.entry_price:.2f} "
-                f"| SL={sig.stop_loss:.2f} | TP={sig.take_profit:.2f} | قناة={src}"
+                f"✉️ إشارة #{self._sig_count} | {sig.signal_type} {sig.symbol} @ {sig.entry_price:.2f} "
+                f"| SL={sig.stop_loss:.2f} | TP={sig.take_profit:.2f} | "
+                f"قناة={channel_name} ({src}) | مشرف={admin_name}"
             )
             try:
                 self.signal_queue.put_nowait(sig)
