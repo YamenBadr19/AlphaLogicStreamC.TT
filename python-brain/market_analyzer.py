@@ -38,35 +38,7 @@ MAX_LOT               = float(os.environ.get("MAX_LOT_SIZE",          "0.05"))
 NEWS_LOT_CAP          = 0.01
 
 
-@dataclass
-class TradingSignal:
-    signal_type:       str   = "BUY"
-    entry_price:       float = 0.0
-    stop_loss:         float = 0.0
-    take_profit:       float = 0.0
-    lot_size:          float = 0.01
-    confidence:        float = 0.0
-    confluence_level:  int   = 0
-    source_channel:    str   = ""
-    raw_text:          str   = ""
-    timestamp:         str   = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-
-    def to_dict(self) -> Dict:
-        return asdict(self)
-
-    def rr_ratio(self) -> float:
-        profit_dist = abs(self.take_profit - self.entry_price)
-        loss_dist   = abs(self.entry_price - self.stop_loss)
-        return round(profit_dist / loss_dist, 2) if loss_dist > 0 else 0.0
-
-    def is_valid(self) -> bool:
-        return (
-            self.entry_price > 0 and
-            self.stop_loss   > 0 and
-            self.take_profit > 0 and
-            self.entry_price != self.stop_loss and
-            self.entry_price != self.take_profit
-        )
+from telegram_listener import TradingSignal
 
 
 @dataclass
@@ -119,10 +91,14 @@ class MarketAnalyzer:
         logger.info("MarketAnalyzer initialized (5-filter pipeline)")
 
     def update_market_data(self, data: Dict):
+        # Per-symbol data from MarketDataFeed: data is keyed by symbol
         self._market.update(data)
 
     def update_news_status(self, status):
         self._news_status = status
+
+    def _market_for(self, symbol: str) -> Dict:
+        return self._market.get(symbol, {})
 
     def _f1_news_gate(self, sig: TradingSignal) -> FilterResult:
         if self._news_status and self._news_status.active:
@@ -134,9 +110,10 @@ class MarketAnalyzer:
         return FilterResult(True, "F1_NEWS", "No high-impact event active")
 
     def _f2_pivot_gate(self, sig: TradingSignal) -> FilterResult:
-        high  = self._market.get('high',  0)
-        low   = self._market.get('low',   0)
-        close = self._market.get('close', 0)
+        m = self._market_for(sig.symbol)
+        high  = m.get('high',  0)
+        low   = m.get('low',   0)
+        close = m.get('close', 0)
         if not (high and low and close):
             return FilterResult(True, "F2_PIVOT", "Market data unavailable — skipped", {"note": "no_data"})
         levels = self._pivot_calc.compute_levels(high, low, close)
@@ -157,7 +134,7 @@ class MarketAnalyzer:
         )
 
     def _f3_rsi_gate(self, sig: TradingSignal) -> FilterResult:
-        rsi = self._market.get('rsi_14', None)
+        rsi = self._market_for(sig.symbol).get('rsi_14', None)
         if rsi is None:
             return FilterResult(True, "F3_RSI", "RSI unavailable — skipped")
         if sig.signal_type == "BUY":
@@ -280,17 +257,12 @@ class MarketAnalyzer:
                 logger.error(f"Analyzer error: {e}", exc_info=True)
 
     async def _get_next(self):
-        done, _ = await asyncio.wait(
-            [
-                asyncio.create_task(self.signal_queue.get()),
-                asyncio.create_task(self.news_queue.get()),
-            ],
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in done:
-            item = task.result()
-            if hasattr(item, 'signal_type'):
-                return "signal", item
-            else:
+        try:
+            item = await asyncio.wait_for(self.signal_queue.get(), timeout=5.0)
+            return "signal", item
+        except asyncio.TimeoutError:
+            try:
+                item = self.news_queue.get_nowait()
                 return "news", item
-        return None
+            except asyncio.QueueEmpty:
+                return None
