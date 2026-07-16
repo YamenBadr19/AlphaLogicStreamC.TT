@@ -18,3 +18,13 @@ expertMode = true
 [postMerge]
 path = "scripts/post-merge.sh"
 timeoutMs = 20000
+
+[userenv]
+
+[userenv.shared]
+CTRADER_MODE = "demo"
+MCP_URL = "http://127.0.0.1:9876/mcp/"
+NEWS_FOLDER_ID = "2"
+SESSION_NAME = "gold_blueprint_session"
+SIGNALS_FOLDER_ID = "4"
+TEST_CHANNEL_ID = "-1003923468637"
