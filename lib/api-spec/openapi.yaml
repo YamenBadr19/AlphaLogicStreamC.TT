@@ -3,20 +3,32 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: Gold Blueprint Trading System API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: bot
+    description: Bot status and control
+  - name: positions
+    description: Open trading positions
+  - name: signals
+    description: Signal audit log
+  - name: balance
+    description: Account balance and equity
+  - name: news
+    description: News mode and economic events
+  - name: market
+    description: Market data and indicators
+
 paths:
   /healthz:
     get:
       operationId: healthCheck
       tags: [health]
       summary: Health check
-      description: Returns server health status
       responses:
         "200":
           description: Healthy
@@ -24,6 +36,194 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /bot/status:
+    get:
+      operationId: getBotStatus
+      tags: [bot]
+      summary: Get bot status
+      responses:
+        "200":
+          description: Bot status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BotStatus"
+
+  /bot/control:
+    post:
+      operationId: controlBot
+      tags: [bot]
+      summary: Start or stop the bot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BotControlInput"
+      responses:
+        "200":
+          description: Updated bot status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BotStatus"
+
+  /positions:
+    get:
+      operationId: getPositions
+      tags: [positions]
+      summary: List open positions
+      responses:
+        "200":
+          description: Open positions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Position"
+
+  /positions/{positionId}/close:
+    post:
+      operationId: closePosition
+      tags: [positions]
+      summary: Close a position
+      parameters:
+        - name: positionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Position closed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PositionCloseResult"
+
+  /positions/{positionId}/breakeven:
+    post:
+      operationId: moveToBreakEven
+      tags: [positions]
+      summary: Move stop loss to break-even
+      parameters:
+        - name: positionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Stop loss moved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PositionActionResult"
+
+  /signals:
+    get:
+      operationId: getSignals
+      tags: [signals]
+      summary: List signal audit log
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [pending, validated, rejected, executed]
+      responses:
+        "200":
+          description: Signal log
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SignalRecord"
+
+  /signals/stats:
+    get:
+      operationId: getSignalStats
+      tags: [signals]
+      summary: Signal statistics summary
+      responses:
+        "200":
+          description: Signal stats
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SignalStats"
+
+  /balance:
+    get:
+      operationId: getBalance
+      tags: [balance]
+      summary: Get account balance and equity
+      responses:
+        "200":
+          description: Balance info
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BalanceInfo"
+
+  /news/status:
+    get:
+      operationId: getNewsStatus
+      tags: [news]
+      summary: Get news mode status and upcoming events
+      responses:
+        "200":
+          description: News status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NewsStatus"
+
+  /market/data:
+    get:
+      operationId: getMarketData
+      tags: [market]
+      summary: Get current market data and indicators
+      responses:
+        "200":
+          description: Market data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketData"
+
+  /activity:
+    get:
+      operationId: getActivity
+      tags: [bot]
+      summary: Recent bot activity feed
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          description: Activity feed
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ActivityItem"
+
 components:
   schemas:
     HealthStatus:
@@ -31,6 +231,321 @@ components:
       properties:
         status:
           type: string
-      required:
-        - status
+      required: [status]
 
+    BotStatus:
+      type: object
+      properties:
+        running:
+          type: boolean
+        mode:
+          type: string
+          enum: [demo, live]
+        uptime_seconds:
+          type: ["integer", "null"]
+        connected_telegram:
+          type: boolean
+        connected_ctrader:
+          type: boolean
+        news_mode_active:
+          type: boolean
+        version:
+          type: string
+        last_signal_at:
+          type: ["string", "null"]
+        open_positions_count:
+          type: integer
+        daily_pnl:
+          type: number
+      required:
+        - running
+        - mode
+        - connected_telegram
+        - connected_ctrader
+        - news_mode_active
+        - version
+        - open_positions_count
+        - daily_pnl
+
+    BotControlInput:
+      type: object
+      properties:
+        action:
+          type: string
+          enum: [start, stop, restart]
+      required: [action]
+
+    Position:
+      type: object
+      properties:
+        position_id:
+          type: string
+        symbol:
+          type: string
+        side:
+          type: string
+          enum: [BUY, SELL]
+        volume:
+          type: number
+        entry_price:
+          type: number
+        current_price:
+          type: number
+        stop_loss:
+          type: ["number", "null"]
+        take_profit:
+          type: ["number", "null"]
+        unrealized_pnl:
+          type: number
+        unrealized_pnl_pips:
+          type: number
+        trailing_stop_active:
+          type: boolean
+        breakeven_moved:
+          type: boolean
+        opened_at:
+          type: string
+        confluence_level:
+          type: ["integer", "null"]
+        signal_source:
+          type: ["string", "null"]
+      required:
+        - position_id
+        - symbol
+        - side
+        - volume
+        - entry_price
+        - current_price
+        - unrealized_pnl
+        - unrealized_pnl_pips
+        - trailing_stop_active
+        - breakeven_moved
+        - opened_at
+
+    PositionCloseResult:
+      type: object
+      properties:
+        position_id:
+          type: string
+        closed:
+          type: boolean
+        close_price:
+          type: number
+        realized_pnl:
+          type: number
+      required: [position_id, closed, close_price, realized_pnl]
+
+    PositionActionResult:
+      type: object
+      properties:
+        position_id:
+          type: string
+        success:
+          type: boolean
+        message:
+          type: string
+      required: [position_id, success, message]
+
+    SignalRecord:
+      type: object
+      properties:
+        id:
+          type: string
+        symbol:
+          type: string
+        side:
+          type: string
+          enum: [BUY, SELL]
+        entry_price:
+          type: number
+        stop_loss:
+          type: ["number", "null"]
+        take_profit:
+          type: ["number", "null"]
+        status:
+          type: string
+          enum: [pending, validated, rejected, executed]
+        rejection_reason:
+          type: ["string", "null"]
+        confluence_level:
+          type: ["integer", "null"]
+        source_channel:
+          type: ["string", "null"]
+        raw_message:
+          type: ["string", "null"]
+        format_type:
+          type: ["string", "null"]
+        received_at:
+          type: string
+        executed_at:
+          type: ["string", "null"]
+        position_id:
+          type: ["string", "null"]
+      required:
+        - id
+        - symbol
+        - side
+        - entry_price
+        - status
+        - received_at
+
+    SignalStats:
+      type: object
+      properties:
+        total_today:
+          type: integer
+        validated_today:
+          type: integer
+        rejected_today:
+          type: integer
+        executed_today:
+          type: integer
+        win_rate_7d:
+          type: number
+        avg_confluence:
+          type: number
+        top_symbols:
+          type: array
+          items:
+            type: string
+      required:
+        - total_today
+        - validated_today
+        - rejected_today
+        - executed_today
+        - win_rate_7d
+        - avg_confluence
+        - top_symbols
+
+    BalanceInfo:
+      type: object
+      properties:
+        balance:
+          type: number
+        equity:
+          type: number
+        free_margin:
+          type: number
+        used_margin:
+          type: number
+        used_margin_percent:
+          type: number
+        can_trade:
+          type: boolean
+        daily_pnl:
+          type: number
+        daily_pnl_percent:
+          type: number
+        updated_at:
+          type: string
+      required:
+        - balance
+        - equity
+        - free_margin
+        - used_margin
+        - used_margin_percent
+        - can_trade
+        - daily_pnl
+        - daily_pnl_percent
+        - updated_at
+
+    NewsStatus:
+      type: object
+      properties:
+        news_mode_active:
+          type: boolean
+        news_mode_reason:
+          type: ["string", "null"]
+        news_mode_until:
+          type: ["string", "null"]
+        upcoming_events:
+          type: array
+          items:
+            $ref: "#/components/schemas/NewsEvent"
+        last_updated:
+          type: string
+      required:
+        - news_mode_active
+        - upcoming_events
+        - last_updated
+
+    NewsEvent:
+      type: object
+      properties:
+        title:
+          type: string
+        currency:
+          type: string
+        impact:
+          type: string
+          enum: [low, medium, high]
+        scheduled_at:
+          type: string
+        minutes_until:
+          type: integer
+      required: [title, currency, impact, scheduled_at, minutes_until]
+
+    MarketData:
+      type: object
+      properties:
+        symbol:
+          type: string
+        current_price:
+          type: number
+        prev_close:
+          type: number
+        change_pct:
+          type: number
+        rsi_14:
+          type: ["number", "null"]
+        atr_14:
+          type: ["number", "null"]
+        ema_50:
+          type: ["number", "null"]
+        pivot_r1:
+          type: ["number", "null"]
+        pivot_s1:
+          type: ["number", "null"]
+        trend:
+          type: string
+          enum: [bullish, bearish, neutral]
+        updated_at:
+          type: string
+      required:
+        - symbol
+        - current_price
+        - prev_close
+        - change_pct
+        - trend
+        - updated_at
+
+    ActivityItem:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum:
+            [
+              signal_received,
+              signal_validated,
+              signal_rejected,
+              trade_opened,
+              trade_closed,
+              breakeven_moved,
+              partial_close,
+              news_mode_on,
+              news_mode_off,
+              bot_started,
+              bot_stopped,
+            ]
+        message:
+          type: string
+        symbol:
+          type: ["string", "null"]
+        pnl:
+          type: ["number", "null"]
+        occurred_at:
+          type: string
+      required: [id, type, message, occurred_at]
