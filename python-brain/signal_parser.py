@@ -326,6 +326,75 @@ def parse_signal(text: str) -> Optional[ParsedSignal]:
 
 
 # ──────────────────────────────────────────────
+# Adapter objects — imported by telegram_listener as
+#   from signal_parser import signal_parser, command_parser
+# ──────────────────────────────────────────────
+
+class _ParsedSignalAdapter:
+    """Wraps ParsedSignal to expose the field names telegram_listener expects."""
+    def __init__(self, ps: ParsedSignal, raw_text: str, reply_to_id=None):
+        self.symbol        = ps.symbol
+        self.side          = ps.direction          # "BUY" | "SELL"
+        self.direction     = ps.direction
+        self.entry_price   = ps.entry
+        self.stop_loss     = ps.sl
+        self.take_profit   = ps.tp[0] if ps.tp else 0.0
+        self.tp_levels     = ps.tp
+        self.format_type   = ps.format_detected
+        self.raw_message   = raw_text
+        self.confidence    = ps.confidence
+        self.reply_to_id   = reply_to_id
+
+
+class _SignalParserAdapter:
+    """signal_parser object used by telegram_listener."""
+    def parse(self, text: str, reply_to_id=None) -> Optional[_ParsedSignalAdapter]:
+        result = parse_signal(text)
+        if result is None:
+            return None
+        return _ParsedSignalAdapter(result, text, reply_to_id)
+
+
+class _CommandParserAdapter:
+    """
+    يكشف أوامر إدارة الصفقات من ردود تليجرام.
+    يُرجع: 'close' | 'breakeven' | 'partial_close' | None
+    """
+    # إغلاق صفقة بعينها بالرد عليها
+    _CLOSE_PATTERNS = [
+        r"\b(سكرها|اسكرها|اغلق|إغلاق|close\s*it|close\s*this|exit|close)\b",
+    ]
+    # تأمين جزئي + breakeven
+    _PARTIAL_PATTERNS = [
+        r"\b(partial|close\s*half|half|أمن\s*وخذ|وخذ\s*ثاني|جزئي|take\s*half)\b",
+    ]
+    # تأمين كامل (breakeven)
+    _BE_PATTERNS = [
+        r"\b(be|breakeven|break[-_]?even|أمن|آمن|secure|lock|تأمين|يأمن)\b",
+    ]
+
+    def parse_command(self, text: str) -> Optional[str]:
+        import re
+        t = text.strip().lower()
+        # الترتيب مهم: close > partial > be
+        for p in self._CLOSE_PATTERNS:
+            if re.search(p, t, re.IGNORECASE | re.UNICODE):
+                return "close"
+        for p in self._PARTIAL_PATTERNS:
+            if re.search(p, t, re.IGNORECASE | re.UNICODE):
+                return "partial_close"
+        for p in self._BE_PATTERNS:
+            if re.search(p, t, re.IGNORECASE | re.UNICODE):
+                return "breakeven"
+        return None
+
+
+# Module-level singletons (imported by telegram_listener)
+signal_parser   = _SignalParserAdapter()
+command_parser  = _CommandParserAdapter()
+
+
+# ──────────────────────────────────────────────
 # CLI smoke-test
 # ──────────────────────────────────────────────
 

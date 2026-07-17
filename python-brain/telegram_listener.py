@@ -31,11 +31,15 @@ class TelegramListener:
         news_queue: Queue,
         market_feed=None,
         be_monitor=None,
+        fix_executor=None,
+        channel_reporter=None,
     ):
         self.signal_queue = signal_queue
         self.news_queue = news_queue
         self.market_feed = market_feed
         self.be_monitor = be_monitor
+        self.fix_executor = fix_executor
+        self.channel_reporter = channel_reporter
         self.client = None
         self._running = False
 
@@ -92,12 +96,32 @@ class TelegramListener:
                 me = await self.client.get_me()
                 logger.info(f"✓ Connected as: {me.first_name} (@{me.username})")
 
+                # Wire the live client into channel_reporter now that it's connected
+                if self.channel_reporter:
+                    self.channel_reporter.set_client(self.client)
+
+                # Wire client into pause_manager for inline buttons
+                from pause_manager import pause_manager as _pm
+                _pm.set_dependencies(
+                    executor    = self.fix_executor,
+                    client      = self.client,
+                    notify_chat = int(os.environ.get("TEST_CHANNEL_ID", 0)) or None,
+                )
+
                 @self.client.on(events.NewMessage)
                 async def handler(event):
                     try:
                         await self._handle_message(event, signals_folder_id, news_folder_id)
                     except Exception as e:
                         logger.error(f"Message handler error: {e}")
+
+                @self.client.on(events.CallbackQuery)
+                async def callback_handler(event):
+                    try:
+                        from pause_manager import pause_manager as _pm2
+                        await _pm2.handle_callback(event, self.fix_executor)
+                    except Exception as e:
+                        logger.error(f"Callback handler error: {e}")
 
                 logger.info("✓ TELEGRAM LISTENER ACTIVE")
                 await self.client.run_until_disconnected()
@@ -122,23 +146,70 @@ class TelegramListener:
         msg_id  = msg.id
         reply_to_id = msg.reply_to_msg_id  # None if not a reply
 
-        # ── 1. Reply-based management command ─────────────────────────────
+        stripped = text.strip().lower()
+
+        # ── 0. أمر اختباري فوري بدون فلاتر ──────────────────────────────
+        if stripped in ("/testbuy", "تجربة شراء", "/test_buy"):
+            logger.info(f"🧪 TEST BUY received from chat={chat_id}")
+            ok = await self.fix_executor.test_market_buy() if self.fix_executor else False
+            reply = ("✅ تم إرسال صفقة اختبار XAUUSD BUY 0.01L إلى cTrader"
+                     if ok else "❌ فشل إرسال الصفقة — تحقق من اتصال cTrader")
+            await self._reply(chat_id, reply)
+            return
+
+        # ── 1. أوامر الإيقاف المؤقت ──────────────────────────────────────
+        from pause_manager import pause_manager
+        if stripped.startswith("/pause ") or stripped == "/pause":
+            arg = stripped.replace("/pause", "").strip() or "infinite"
+            msg = await pause_manager.pause(arg, chat_id=chat_id)
+            await self._reply(chat_id, msg)
+            return
+
+        if stripped in ("ايقاف حتى اشعار اخر", "إيقاف حتى إشعار آخر",
+                         "حتى اشعار اخر", "إيقاف نهائي"):
+            msg = await pause_manager.pause("infinite", chat_id=chat_id)
+            await self._reply(chat_id, msg)
+            return
+
+        # ── 2. أوامر استئناف التشغيل ─────────────────────────────────────
+        if stripped in ("/resume", "استمر", "تشغيل", "شغّل", "شغل", "استأنف"):
+            msg = await pause_manager.resume()
+            await self._reply(chat_id, msg)
+            return
+
+        # ── 3. إغلاق الكل / إيقاف للجميع ────────────────────────────────
+        _is_master = self._is_master_chat(chat_id)
+        if stripped in ("إغلاق الكل", "اغلاق الكل", "إيقاف للجميع",
+                         "ايقاف للجميع", "close all", "closeall"):
+            if self.fix_executor:
+                if _is_master:
+                    n = await self.fix_executor.close_all()
+                    await self._reply(chat_id, f"✅ أُغلقت {n} صفقة (جميع الحساب)")
+                else:
+                    n = await self.fix_executor.close_by_channel(chat_id)
+                    await self._reply(chat_id, f"✅ أُغلقت {n} صفقة لهذه القناة")
+            return
+
+        # ── 4. تأمين كل صفقات القناة ─────────────────────────────────────
+        if stripped in ("تأمين", "يأمن", "أمّن", "أمن الكل", "secure all"):
+            if self.fix_executor:
+                n = await self.fix_executor.be_by_channel(
+                    None if _is_master else chat_id
+                )
+                await self._reply(chat_id, f"🔵 تأمين {n} صفقة — SL انتقل لنقطة الدخول")
+            return
+
+        # ── 5. أوامر الرد على توصية (reply-based) ───────────────────────
         if reply_to_id is not None:
             position_id = self.get_position_for_message(reply_to_id)
             if position_id:
                 command = command_parser.parse_command(text)
                 if command:
                     logger.info(f"Command [{command}] → position {position_id}")
-                    await self._dispatch_command(command, position_id)
+                    await self._dispatch_command(command, position_id, chat_id)
                     return
-                # Not a management command — may still be a new signal
-                # Fall through to signal parsing
 
-        # ── 2. Determine folder membership ────────────────────────────────
-        # In production, check if chat_id is in the signals or news folder.
-        # For simplicity we check against folder IDs directly.
-        # Folder IDs from config are dialog filter IDs — the listener
-        # subscribes to individual channels inside those folders.
+        # ── 6. تحديد مصدر الرسالة (قناة إشارات أم أخبار) ───────────────
         is_signals = (signals_folder_id == 0 or chat_id == signals_folder_id)
         is_news    = (news_folder_id != 0 and chat_id == news_folder_id)
 
@@ -149,10 +220,10 @@ class TelegramListener:
         if not is_signals:
             return
 
-        # ── 3. Parse as signal ─────────────────────────────────────────────
+        # ── 7. تحليل الإشارة التجارية ────────────────────────────────────
         parsed = signal_parser.parse(text, reply_to_id=reply_to_id)
         if not parsed:
-            logger.debug(f"No signal found in message: {text[:80]!r}")
+            logger.debug(f"No signal: {text[:80]!r}")
             return
 
         signal_dict = {
@@ -176,15 +247,43 @@ class TelegramListener:
             f"[{parsed.format_type}] msg={msg_id}"
         )
 
-    async def _dispatch_command(self, command: str, position_id: str):
-        """
-        Send position management command to the execution bridge / cTrader API.
-        """
-        if self.be_monitor:
-            if command == "breakeven":
+    async def _dispatch_command(self, command: str, position_id: str,
+                               chat_id: int = None):
+        """تنفيذ أمر إدارة الصفقة."""
+        ex = self.fix_executor
+        if command == "close":
+            if ex:
+                ok = await ex.close_position(position_id)
+                await self._reply(chat_id, "✅ تم إغلاق الصفقة" if ok
+                                  else "❌ فشل إغلاق الصفقة")
+        elif command == "breakeven":
+            if self.be_monitor:
                 await self.be_monitor.move_to_breakeven(position_id)
-            elif command == "partial_close":
+            elif ex:
+                await ex._modify_stop_loss(position_id,
+                    ex.positions[position_id].entry_price
+                    if position_id in ex.positions else 0)
+        elif command == "partial_close":
+            if self.be_monitor:
                 await self.be_monitor.partial_close_and_breakeven(position_id)
+
+    async def _reply(self, chat_id, text: str):
+        """إرسال رد — يفشل بصمت إذا تعذّر الإرسال."""
+        if self.client and chat_id:
+            try:
+                await self.client.send_message(chat_id, text)
+            except Exception as e:
+                logger.warning(f"_reply failed: {e}")
+
+    def _is_master_chat(self, chat_id: int) -> bool:
+        """
+        هل المحادثة مصدر موثوق (دردشة خاصة أو قناة التقارير الرئيسية)؟
+        - الدردشات الخاصة: chat_id > 0
+        - قناة TEST_CHANNEL_ID (مُعرَّفة في البيئة)
+        """
+        import os
+        master = int(os.environ.get("TEST_CHANNEL_ID", "0"))
+        return chat_id > 0 or chat_id == master
 
     async def stop(self):
         self._running = False

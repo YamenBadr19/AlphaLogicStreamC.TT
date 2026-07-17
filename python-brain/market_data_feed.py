@@ -104,9 +104,7 @@ class MarketDataFeed:
         """
         try:
             import yfinance as yf
-            import pandas as pd
             import numpy as np
-            from talib import RSI, ATR, EMA, MACD, BBANDS
 
             for symbol in self.symbols:
                 try:
@@ -118,6 +116,88 @@ class MarketDataFeed:
             logger.error(f"Required library missing: {e}")
             await asyncio.sleep(30)
 
+    # ── Pure-numpy indicator helpers (no C library needed) ──────────────
+
+    @staticmethod
+    def _ema(arr, period):
+        """Exponential Moving Average — pure numpy."""
+        import numpy as np
+        if len(arr) < period:
+            return np.full(len(arr), arr[-1])
+        k = 2.0 / (period + 1)
+        result = np.empty(len(arr))
+        result[:period] = np.nan
+        result[period - 1] = np.mean(arr[:period])
+        for i in range(period, len(arr)):
+            result[i] = arr[i] * k + result[i - 1] * (1 - k)
+        return result
+
+    @staticmethod
+    def _rsi(closes, period=14):
+        """Relative Strength Index — pure numpy."""
+        import numpy as np
+        if len(closes) < period + 1:
+            return np.full(len(closes), 50.0)
+        deltas = np.diff(closes)
+        gains = np.where(deltas > 0, deltas, 0.0)
+        losses = np.where(deltas < 0, -deltas, 0.0)
+        avg_gain = np.convolve(gains, np.ones(period) / period, mode='valid')
+        avg_loss = np.convolve(losses, np.ones(period) / period, mode='valid')
+        rs = np.where(avg_loss == 0, 100.0, avg_gain / avg_loss)
+        rsi = 100.0 - 100.0 / (1.0 + rs)
+        pad = np.full(len(closes) - len(rsi), np.nan)
+        return np.concatenate([pad, rsi])
+
+    @staticmethod
+    def _atr(highs, lows, closes, period=14):
+        """Average True Range — pure numpy."""
+        import numpy as np
+        if len(closes) < 2:
+            return np.full(len(closes), 0.0)
+        tr = np.maximum(highs[1:] - lows[1:],
+             np.maximum(np.abs(highs[1:] - closes[:-1]),
+                        np.abs(lows[1:]  - closes[:-1])))
+        atr = np.full(len(closes), np.nan)
+        if len(tr) >= period:
+            atr[period] = np.mean(tr[:period])
+            for i in range(period + 1, len(closes)):
+                atr[i] = (atr[i - 1] * (period - 1) + tr[i - 1]) / period
+        return atr
+
+    @classmethod
+    def _macd(cls, closes, fast=12, slow=26, signal=9):
+        """MACD — pure numpy."""
+        import numpy as np
+        ema_fast = cls._ema(closes, fast)
+        ema_slow = cls._ema(closes, slow)
+        macd_line = ema_fast - ema_slow
+        valid = macd_line[~np.isnan(macd_line)]
+        if len(valid) < signal:
+            z = np.zeros(len(closes))
+            return z, z, z
+        sig_arr = cls._ema(valid, signal)
+        pad = np.full(len(closes) - len(valid), np.nan)
+        macd_full = np.concatenate([pad, valid])
+        sig_pad  = np.full(len(closes) - len(sig_arr), np.nan)
+        sig_full = np.concatenate([sig_pad, sig_arr])
+        return macd_full, sig_full, macd_full - sig_full
+
+    @staticmethod
+    def _bbands(closes, period=20, std_dev=2):
+        """Bollinger Bands — pure numpy."""
+        import numpy as np
+        mid = np.full(len(closes), np.nan)
+        upper = np.full(len(closes), np.nan)
+        lower = np.full(len(closes), np.nan)
+        for i in range(period - 1, len(closes)):
+            window = closes[i - period + 1:i + 1]
+            m = np.mean(window)
+            s = np.std(window, ddof=0)
+            mid[i] = m
+            upper[i] = m + std_dev * s
+            lower[i] = m - std_dev * s
+        return upper, mid, lower
+
     async def _fetch_and_calculate(self, symbol: str):
         """
         Fetch OHLC data and calculate all technical indicators.
@@ -125,7 +205,6 @@ class MarketDataFeed:
         try:
             import yfinance as yf
             import numpy as np
-            from talib import RSI, ATR, EMA, MACD, BBANDS
 
             loop = asyncio.get_event_loop()
 
@@ -141,11 +220,11 @@ class MarketDataFeed:
                 return
 
             # Extract OHLCV
-            opens = df['Open'].values
-            highs = df['High'].values
-            lows = df['Low'].values
-            closes = df['Close'].values
-            volumes = df['Volume'].values if 'Volume' in df else np.zeros(len(df))
+            opens = df['Open'].values.astype(float)
+            highs = df['High'].values.astype(float)
+            lows = df['Low'].values.astype(float)
+            closes = df['Close'].values.astype(float)
+            volumes = df['Volume'].values.astype(float) if 'Volume' in df else np.zeros(len(df))
 
             # Current values
             current_price = float(closes[-1])
@@ -158,27 +237,31 @@ class MarketDataFeed:
             prev_high = float(highs[-2]) if len(highs) > 1 else current_high
             prev_low = float(lows[-2]) if len(lows) > 1 else current_low
 
-            # Calculate indicators
-            rsi = float(RSI(closes, timeperiod=14)[-1]) if len(closes) > 14 else 50.0
-            atr = float(ATR(highs, lows, closes, timeperiod=14)[-1]) if len(closes) > 14 else 0.0
-            ema50 = float(EMA(closes, timeperiod=50)[-1]) if len(closes) > 50 else current_price
-            ema200 = float(EMA(closes, timeperiod=200)[-1]) if len(closes) > 200 else current_price
+            # Calculate indicators (pure numpy, no ta-lib)
+            rsi_arr  = self._rsi(closes, 14)
+            atr_arr  = self._atr(highs, lows, closes, 14)
+            ema50_arr  = self._ema(closes, 50)
+            ema200_arr = self._ema(closes, 200)
+
+            rsi   = float(rsi_arr[-1])   if not (len(closes) <= 14  or np.isnan(rsi_arr[-1]))   else 50.0
+            atr   = float(atr_arr[-1])   if not (len(closes) <= 14  or np.isnan(atr_arr[-1]))   else 0.0
+            ema50 = float(ema50_arr[-1]) if not (len(closes) <= 50  or np.isnan(ema50_arr[-1])) else current_price
+            ema200= float(ema200_arr[-1])if not (len(closes) <= 200 or np.isnan(ema200_arr[-1]))else current_price
 
             # MACD
             if len(closes) > 26:
-                macd, signal, histogram = MACD(closes, fastperiod=12, slowperiod=26, signalperiod=9)
-                macd_val = float(macd[-1])
-                macd_signal = float(signal[-1])
-                macd_hist = float(histogram[-1])
+                macd_arr, sig_arr, hist_arr = self._macd(closes)
+                def _safe(a): return float(a[-1]) if not np.isnan(a[-1]) else 0.0
+                macd_val, macd_signal, macd_hist = _safe(macd_arr), _safe(sig_arr), _safe(hist_arr)
             else:
                 macd_val = macd_signal = macd_hist = 0.0
 
             # Bollinger Bands
             if len(closes) > 20:
-                bb_upper, bb_middle, bb_lower = BBANDS(closes, timeperiod=20, nbdevup=2, nbdevdn=2)
-                bb_upper = float(bb_upper[-1])
-                bb_middle = float(bb_middle[-1])
-                bb_lower = float(bb_lower[-1])
+                bb_u, bb_m, bb_l = self._bbands(closes)
+                bb_upper  = float(bb_u[-1]) if not np.isnan(bb_u[-1]) else current_price * 1.02
+                bb_middle = float(bb_m[-1]) if not np.isnan(bb_m[-1]) else current_price
+                bb_lower  = float(bb_l[-1]) if not np.isnan(bb_l[-1]) else current_price * 0.98
             else:
                 bb_upper = current_price * 1.02
                 bb_middle = current_price

@@ -42,7 +42,7 @@ logging.basicConfig(
 logger = logging.getLogger('main')
 
 from market_data_feed  import MarketDataFeed
-from news_feed         import ForexNewsFeed
+from news_feed         import NewsFeed
 from telegram_listener import TelegramListener, BreakEvenMonitor
 from market_analyzer   import MarketAnalyzer
 from fix_executor      import MCPExecutor
@@ -50,6 +50,8 @@ from signal_queue      import ExecutionBridge
 from balance_manager   import BalanceManager
 from channel_reporter  import ChannelReporter
 from control_bot       import ControlBot
+from risk_manager      import RiskManager
+from pause_manager     import pause_manager
 
 # استخدم cTrader Open API مباشرة إذا كان ACCESS_TOKEN موجوداً
 _USE_OPEN_API = bool(os.environ.get("CTRADER_ACCESS_TOKEN", "").strip())
@@ -68,16 +70,17 @@ async def _market_data_sync_loop(market_feed, analyzer):
     """
     while True:
         snap = market_feed.snapshot
-        analyzer.update_market_data({
-            'high':          snap.prev_high,
-            'low':           snap.prev_low,
-            'close':         snap.prev_close,
-            'current_price': snap.current_price,
-            'rsi_14':        snap.rsi_14,
-            'atr_14':        snap.atr_14,
-            'ema_50':        snap.ema_50,
-            'close_history': snap.close_history,
-        })
+        if snap is not None:
+            analyzer.update_market_data({
+                'high':          snap.prev_high,
+                'low':           snap.prev_low,
+                'close':         snap.prev_close,
+                'current_price': snap.current_price,
+                'rsi_14':        snap.rsi_14,
+                'atr_14':        snap.atr_14,
+                'ema_50':        snap.ema_50,
+                'close_history': getattr(snap, 'close_history', []),
+            })
         await asyncio.sleep(5)
 
 
@@ -103,7 +106,8 @@ async def main():
 
     # ── Core components ────────────────────────────────
     market_feed     = MarketDataFeed()
-    news_feed       = ForexNewsFeed()
+    news_feed       = NewsFeed()
+    news_feed.start()   # runs in background thread — no await needed
     balance_manager = BalanceManager()
     channel_reporter = ChannelReporter()
 
@@ -124,14 +128,13 @@ async def main():
     )
 
     listener = TelegramListener(
-        signal_queue = signal_queue,
-        news_queue   = news_queue,
-        market_feed  = market_feed,
-        be_monitor   = be_monitor,
+        signal_queue     = signal_queue,
+        news_queue       = news_queue,
+        market_feed      = market_feed,
+        be_monitor       = be_monitor,
+        fix_executor     = mcp_executor,
+        channel_reporter = channel_reporter,   # client wired after connect
     )
-
-    # Wire the shared Telegram client into channel reporter
-    channel_reporter.set_client(listener.client)
 
     analyzer = MarketAnalyzer(
         signal_queue    = signal_queue,
@@ -146,11 +149,17 @@ async def main():
         channel_reporter = channel_reporter,
     )
 
+    risk_manager = RiskManager(
+        executor         = mcp_executor,
+        channel_reporter = channel_reporter,
+    )
+
     control_bot = ControlBot(
-        balance_manager = balance_manager,
-        fix_executor    = mcp_executor,
-        news_feed       = news_feed,
-        market_feed     = market_feed,
+        balance_manager  = balance_manager,
+        fix_executor     = mcp_executor,
+        news_feed        = news_feed,
+        market_feed      = market_feed,
+        channel_reporter = channel_reporter,
     )
 
     broker_label = "cTrader Open API → demo.ctraderapi.com:5035" if _USE_OPEN_API else "cTrader MCP @ http://127.0.0.1:9876/mcp/"
@@ -160,7 +169,7 @@ async def main():
     logger.info("=" * 65)
     logger.info("  Coroutines: MarketData | NewsCalendar | Telegram")
     logger.info("             5-Filter Analyzer | Open API Executor")
-    logger.info("             ExecutionBridge | Tier1/2+Trail SL Mgr")
+    logger.info("             ExecutionBridge | RiskManager | BreakEvenMonitor")
     logger.info("             BalanceManager | ControlBot | Heartbeat")
     logger.info(f"  Broker:    {broker_label}")
     logger.info(f"  Account:   {os.environ.get('CTRADER_ACCOUNT_ID','?')} (Demo)")
@@ -169,14 +178,14 @@ async def main():
     try:
         await asyncio.gather(
             market_feed.run_forever(),                       # 1.  Live XAUUSD data
-            news_feed.run_forever(),                         # 2.  ForexFactory calendar
-            listener.run_with_reconnect(),                   # 3.  Telegram userbot
-            analyzer.run(),                                  # 4.  5-filter pipeline
-            mcp_executor.run_forever(),                      # 5.  MCP keepalive
-            bridge.relay_loop(),                             # 6.  Execution relay
-            be_monitor.run_forever(),                        # 7.  Tier1/2 + trailing SL
-            balance_manager.run_forever(),                   # 8.  MCP balance polling
-            control_bot.run_forever(),                       # 9.  Telegram control bot
+            listener.run_with_reconnect(),                   # 2.  Telegram userbot
+            analyzer.run(),                                  # 3.  5-filter pipeline
+            mcp_executor.run_forever(),                      # 4.  cTrader API keepalive
+            bridge.relay_loop(),                             # 5.  Execution relay
+            be_monitor.run_forever(),                        # 6.  Breakeven monitor
+            risk_manager.run_forever(),                      # 7.  TP1/TP2 + Early BE
+            balance_manager.run_forever(),                   # 8.  Balance polling
+            control_bot.run_forever(),                       # 9.  Status reports
             _heartbeat_loop(),                               # 10. Watchdog liveness
             _market_data_sync_loop(market_feed, analyzer),  # 11. Market data → analyzer
         )
@@ -186,6 +195,7 @@ async def main():
         logger.critical(f"Fatal error: {e}", exc_info=True)
         sys.exit(1)
     finally:
+        news_feed.stop()
         await listener.stop()
         try:
             HEARTBEAT_FILE.unlink(missing_ok=True)

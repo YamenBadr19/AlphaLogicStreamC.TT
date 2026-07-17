@@ -60,22 +60,30 @@ class BalanceManager:
         self._can_trade = False
         logger.info("BalanceManager initialized")
 
-    async def update_from_api(self, balance: float, equity: float):
+    async def update_from_api(self, balance: float, equity: float,
+                             used_margin: float = None):
         """
-        Update balance and equity from broker API.
-        Called by CTraderOpenAPI.
+        تحديث الرصيد والأسهم من API الوسيط.
+        يُستدعى من CTraderOpenAPI.
+        used_margin: الهامش المستخدم — إذا لم يُرسَل يُحسَب تقريبياً.
         """
-        used_margin = balance - (equity - balance)  # Rough approximation
-        used_margin_percent = (
-            (used_margin / balance * 100) if balance > 0 else 0
-        )
+        if used_margin is not None:
+            # قيمة حقيقية من API
+            um = max(0.0, used_margin)
+        else:
+            # تقريب: الهامش المستخدم = الفرق بين الرصيد والأسهم عند الخسارة
+            # عند التساوي (لا صفقات أو ربح = خسارة) نفترض صفر
+            pnl = equity - balance
+            um = max(0.0, -pnl)   # خسارة غير محققة فقط
+
+        used_margin_percent = (um / balance * 100) if balance > 0 else 0.0
 
         self._state = BalanceState(
             balance=balance,
             equity=equity,
-            free_margin=balance - used_margin,
-            used_margin=max(0, used_margin),
-            used_margin_percent=max(0, used_margin_percent),
+            free_margin=max(0.0, balance - um),
+            used_margin=um,
+            used_margin_percent=used_margin_percent,
         )
 
         self._can_trade = self._state.is_healthy()

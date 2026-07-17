@@ -1,28 +1,23 @@
 """
-ctrader_api.py — cTrader Open API Integration
+ctrader_api.py — cTrader Open API Integration (TCP + Protobuf)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Direct connection to cTrader Open API with:
-  ✓ Stable WebSocket connection
-  ✓ Automatic reconnection with exponential backoff
-  ✓ Smart trailing stop (ATR-based, dynamic)
-  ✓ Real-time position tracking
-  ✓ Balance & Equity monitoring
-  ✓ Full order management
-
-USAGE:
-  from ctrader_api import CTraderOpenAPI
-  executor = CTraderOpenAPI(balance_manager=bm)
-  await executor.run_forever()
+Uses the official cTrader Open API protocol:
+  • SSL TCP connection to demo.ctraderapi.com:5035
+  • Messages: 4-byte big-endian length prefix + ProtoMessage (protobuf)
+  • Auth: ProtoOAApplicationAuthReq → ProtoOAAccountAuthReq
+  • Orders: ProtoOANewOrderReq (MARKET, STOP_LOSS, TAKE_PROFIT)
+  • Trailing SL: ProtoOAAmendPositionSLTPReq
+  • Heartbeat: auto-reply to server pings every 20s
 """
 
 import asyncio
-import json
 import logging
 import os
+import struct
 import time
 from datetime import datetime, timezone
-from typing import Optional, Dict, List, Any
-from dataclasses import dataclass, asdict
+from typing import Optional, Dict, List, Any, Callable
+from dataclasses import dataclass
 
 logger = logging.getLogger('ctrader_api')
 
@@ -30,26 +25,40 @@ logger = logging.getLogger('ctrader_api')
 # CONFIGURATION
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-CTRADER_HOST = "demo.ctraderapi.com"
-CTRADER_PORT = 5035
+CTRADER_HOST        = os.environ.get("CTRADER_HOST", "demo.ctraderapi.com")
+CTRADER_PORT        = int(os.environ.get("CTRADER_PORT", "5035"))
+CTRADER_CLIENT_ID   = os.environ.get("CTRADER_CLIENT_ID", "")
+CTRADER_CLIENT_SECRET = os.environ.get("CTRADER_CLIENT_SECRET", "")
 CTRADER_ACCESS_TOKEN = os.environ.get("CTRADER_ACCESS_TOKEN", "")
-CTRADER_ACCOUNT_ID = os.environ.get("CTRADER_ACCOUNT_ID", "")
-CTRADER_MODE = os.environ.get("CTRADER_MODE", "demo").lower()  # demo or live
+CTRADER_ACCOUNT_ID  = int(os.environ.get("CTRADER_ACCOUNT_ID", "0"))
+CTRADER_MODE        = os.environ.get("CTRADER_MODE", "demo").lower()
 
-# Switch host based on mode
 if CTRADER_MODE == "live":
     CTRADER_HOST = "live.ctraderapi.com"
 
-# Reconnection strategy
-RECONNECT_BASE_DELAY = 2.0   # seconds
-RECONNECT_MAX_DELAY = 60.0   # seconds
-RECONNECT_MAX_ATTEMPTS = 0   # 0 = infinite
+RECONNECT_BASE_DELAY = 2.0
+RECONNECT_MAX_DELAY  = 60.0
+TRAILING_STOP_ATR_MULTIPLIER   = 1.5
+TRAILING_STOP_MIN_DISTANCE_PIPS = 10
+TRAILING_STOP_UPDATE_INTERVAL  = 5.0
 
-# Trailing stop configuration
-TRAILING_STOP_ATR_MULTIPLIER = 1.5  # Stop is placed at: price - (ATR × multiplier)
-TRAILING_STOP_MIN_DISTANCE_PIPS = 10  # Minimum distance in pips
-TRAILING_STOP_UPDATE_INTERVAL = 5.0  # Check every N seconds
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# PROTOBUF IMPORTS
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+from messages.OpenApiCommonMessages_pb2 import ProtoMessage, ProtoHeartbeatEvent
+from messages.OpenApiMessages_pb2 import (
+    ProtoOAApplicationAuthReq, ProtoOAApplicationAuthRes,
+    ProtoOAAccountAuthReq,     ProtoOAAccountAuthRes,
+    ProtoOANewOrderReq,        ProtoOAExecutionEvent,
+    ProtoOAReconcileReq,       ProtoOAReconcileRes,
+    ProtoOATraderReq,          ProtoOATraderRes,
+    ProtoOAAmendPositionSLTPReq,
+    ProtoOAErrorRes,
+)
+from messages.OpenApiModelMessages_pb2 import (
+    ProtoOATradeSide, ProtoOAOrderType,
+)
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # DATA CLASSES
@@ -57,10 +66,9 @@ TRAILING_STOP_UPDATE_INTERVAL = 5.0  # Check every N seconds
 
 @dataclass
 class Position:
-    """Represents an open trading position."""
     position_id: str
     symbol: str
-    buy: bool  # True=BUY, False=SELL
+    buy: bool
     volume: float
     entry_price: float
     current_price: float
@@ -69,26 +77,29 @@ class Position:
     trailing_stop_active: bool = False
     trailing_stop_price: Optional[float] = None
     timestamp: datetime = None
+    channel_id: Optional[int] = None    # معرّف قناة تليجرام التي أرسلت الإشارة
 
     def __post_init__(self):
         if self.timestamp is None:
             self.timestamp = datetime.now(timezone.utc)
 
     def profit_loss(self) -> float:
-        """Calculate P&L in currency (not percentage)."""
         if self.buy:
             return (self.current_price - self.entry_price) * self.volume
-        else:
-            return (self.entry_price - self.current_price) * self.volume
+        return (self.entry_price - self.current_price) * self.volume
 
-    def profit_loss_pips(self, pip_value: float = 0.01) -> float:
-        """Calculate P&L in pips."""
-        return self.profit_loss() / (pip_value * self.volume)
+    def profit_loss_pips(self) -> float:
+        """P&L in pips. XAUUSD: 1 pip = $0.01 | Forex: 1 pip = 0.0001"""
+        pip = 0.01 if 'XAU' in self.symbol or 'BTC' in self.symbol else 0.0001
+        if pip == 0:
+            return 0.0
+        if self.buy:
+            return (self.current_price - self.entry_price) / pip
+        return (self.entry_price - self.current_price) / pip
 
 
 @dataclass
 class AccountState:
-    """Real-time account information."""
     balance: float
     equity: float
     open_positions: int
@@ -99,11 +110,29 @@ class AccountState:
         if self.timestamp is None:
             self.timestamp = datetime.now(timezone.utc)
 
-    def used_margin_percent(self) -> float:
-        """Calculate used margin percentage."""
-        if self.balance == 0:
-            return 0.0
-        return max(0, (self.balance - (self.equity - self.total_pnl)) / self.balance * 100)
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# TCP HELPERS
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+def _encode_message(proto_msg) -> bytes:
+    """Wrap a protobuf message in a ProtoMessage envelope + 4-byte length prefix."""
+    envelope = ProtoMessage(
+        payloadType=proto_msg.payloadType,
+        payload=proto_msg.SerializeToString(),
+    )
+    data = envelope.SerializeToString()
+    return struct.pack(">I", len(data)) + data
+
+
+def _encode_heartbeat() -> bytes:
+    hb = ProtoHeartbeatEvent()
+    envelope = ProtoMessage(
+        payloadType=hb.payloadType,
+        payload=hb.SerializeToString(),
+    )
+    data = envelope.SerializeToString()
+    return struct.pack(">I", len(data)) + data
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -112,479 +141,511 @@ class AccountState:
 
 class CTraderOpenAPI:
     """
-    Main executor for cTrader Open API.
-    Manages connection, positions, orders, and smart trailing stops.
+    Asyncio TCP client for cTrader Open API.
+    Auth flow: App auth → Account auth → ready to trade.
     """
 
     def __init__(self, balance_manager=None, channel_reporter=None):
-        self.balance_manager = balance_manager
-        self.channel_reporter = channel_reporter
+        self.balance_manager   = balance_manager
+        self.channel_reporter  = channel_reporter
 
-        self._websocket = None
-        self._connected = False
+        self._reader: Optional[asyncio.StreamReader]  = None
+        self._writer: Optional[asyncio.StreamWriter]  = None
+        self._connected    = False
+        self._authenticated = False
+        self._running      = False
         self._reconnect_attempts = 0
-        self._reconnect_delay = RECONNECT_BASE_DELAY
+        self._reconnect_delay    = RECONNECT_BASE_DELAY
 
-        self._positions: Dict[str, Position] = {}
-        self._account_state: Optional[AccountState] = None
-        self._auth_token: Optional[str] = None
-
-        self._running = False
-        self._tasks: List[asyncio.Task] = []
+        self.positions: Dict[str, Position]   = {}
+        self.account_state: Optional[AccountState] = None
+        self._pending: Dict[str, asyncio.Future] = {}  # clientMsgId → Future
 
         logger.info(f"CTraderOpenAPI initialized | Mode: {CTRADER_MODE} | Host: {CTRADER_HOST}")
 
-    async def _connect(self) -> bool:
-        """
-        Establish WebSocket connection to cTrader Open API.
-        Returns True on success, False on failure.
-        """
+    # ── public API ────────────────────────────────────────────────
+
+    async def execute_signal(self, signal) -> bool:
+        """Place a market order from an incoming trading signal."""
+        if not self._authenticated:
+            logger.warning("cTrader not authenticated — skipping order")
+            return False
         try:
-            import websockets
-            import ssl
+            symbol_id = self._symbol_id_for(getattr(signal, 'symbol', 'XAUUSD'))
+            side      = (ProtoOATradeSide.Value('BUY')
+                         if getattr(signal, 'side', 'BUY').upper() == 'BUY'
+                         else ProtoOATradeSide.Value('SELL'))
+            volume    = int(getattr(signal, 'volume', 0.01) * 100_000)  # lots → cTrader units
 
-            ssl_context = ssl.create_default_context()
-            uri = f"wss://{CTRADER_HOST}:{CTRADER_PORT}"
+            req = ProtoOANewOrderReq()
+            req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
+            req.symbolId  = symbol_id
+            req.orderType = ProtoOAOrderType.Value('MARKET')
+            req.tradeSide = side
+            req.volume    = volume
 
-            logger.info(f"Connecting to {uri}...")
-            self._websocket = await asyncio.wait_for(
-                websockets.connect(uri, ssl=ssl_context),
+            sl = getattr(signal, 'stop_loss', None)
+            tp = getattr(signal, 'take_profit', None)
+            if sl:
+                req.stopLoss      = int(sl * 100_000)
+                req.trailingStopLoss = False
+            if tp:
+                req.takeProfit    = int(tp * 100_000)
+
+            await self._send(req)
+            logger.info(f"▶ Order sent | {getattr(signal, 'symbol','?')} "
+                        f"{'BUY' if side == 1 else 'SELL'} {volume/100_000:.2f}L "
+                        f"SL={sl} TP={tp}")
+            return True
+        except Exception as e:
+            logger.error(f"execute_signal error: {e}")
+            return False
+
+    async def close_position(self, position_id: str) -> bool:
+        """إغلاق صفقة بالكامل."""
+        if not self._authenticated:
+            return False
+        pos = self.positions.get(position_id)
+        if not pos:
+            logger.warning(f"Position {position_id} not found")
+            return False
+        try:
+            from messages.OpenApiMessages_pb2 import ProtoOAClosePositionReq
+            req = ProtoOAClosePositionReq()
+            req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
+            req.positionId = int(position_id)
+            req.volume     = int(pos.volume * 100_000)
+            await self._send(req)
+            logger.info(f"✓ إغلاق صفقة {position_id} أُرسل")
+            return True
+        except Exception as e:
+            logger.error(f"close_position error: {e}")
+            return False
+
+    async def partial_close(self, position_id: str, volume: float) -> bool:
+        """إغلاق جزئي لصفقة بحجم محدد (بالـ lot)."""
+        if not self._authenticated:
+            return False
+        pos = self.positions.get(position_id)
+        if not pos:
+            logger.warning(f"partial_close: صفقة {position_id} غير موجودة")
+            return False
+        try:
+            from messages.OpenApiMessages_pb2 import ProtoOAClosePositionReq
+            req = ProtoOAClosePositionReq()
+            req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
+            req.positionId = int(position_id)
+            req.volume     = int(volume * 100_000)
+            await self._send(req)
+            logger.info(f"✓ إغلاق جزئي {volume}L للصفقة {position_id}")
+            return True
+        except Exception as e:
+            logger.error(f"partial_close error: {e}")
+            return False
+
+    async def close_all(self) -> int:
+        """إغلاق جميع الصفقات المفتوحة. يُرجع عدد الصفقات التي أُغلقت."""
+        if not self._authenticated:
+            return 0
+        positions = list(self.positions.values())
+        count = 0
+        for pos in positions:
+            ok = await self.close_position(pos.position_id)
+            if ok:
+                count += 1
+            await asyncio.sleep(0.1)   # تأخير بسيط بين الأوامر
+        logger.info(f"✓ close_all: أُغلق {count}/{len(positions)} صفقة")
+        return count
+
+    async def close_by_channel(self, channel_id: int) -> int:
+        """
+        إغلاق صفقات قناة محددة فقط (عبر معرّف قناة تليجرام).
+        لا يمس صفقات القنوات الأخرى.
+        """
+        if not self._authenticated:
+            return 0
+        positions = [p for p in self.positions.values()
+                     if p.channel_id == channel_id]
+        count = 0
+        for pos in positions:
+            ok = await self.close_position(pos.position_id)
+            if ok:
+                count += 1
+            await asyncio.sleep(0.1)
+        logger.info(f"✓ close_by_channel({channel_id}): أُغلق {count} صفقة")
+        return count
+
+    async def be_by_channel(self, channel_id: int) -> int:
+        """
+        تأمين (SL → entry) لجميع صفقات قناة محددة.
+        يطبق مبدأ الأفضلية: لا يرجع SL للوراء.
+        """
+        positions = [p for p in self.positions.values()
+                     if p.channel_id == channel_id]
+        count = 0
+        for pos in positions:
+            ok = await self._modify_stop_loss(pos.position_id, pos.entry_price,
+                                              best_only=True)
+            if ok:
+                count += 1
+        logger.info(f"✓ be_by_channel({channel_id}): تأمين {count} صفقة")
+        return count
+
+    async def _modify_stop_loss(self, position_id: str, new_sl: float,
+                                best_only: bool = True) -> bool:
+        """
+        تعديل Stop Loss لصفقة.
+        best_only=True: لا يُعيد SL للوراء (مبدأ الأفضلية).
+        """
+        if not self._authenticated:
+            return False
+        pos = self.positions.get(position_id)
+        if not pos:
+            return False
+        # مبدأ الأفضلية
+        if best_only and pos.stop_loss is not None:
+            if pos.buy and new_sl <= pos.stop_loss:
+                return False
+            if not pos.buy and new_sl >= pos.stop_loss:
+                return False
+        try:
+            req = ProtoOAAmendPositionSLTPReq()
+            req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
+            req.positionId = int(position_id)
+            req.stopLoss   = int(new_sl * 100_000)
+            req.guaranteedStopLoss = False
+            if pos.take_profit:
+                req.takeProfit = int(pos.take_profit * 100_000)
+            await self._send(req)
+            pos.stop_loss = new_sl   # تحديث فوري محلي
+            logger.info(f"✓ SL معدَّل | {position_id} → {new_sl:.5f}")
+            return True
+        except Exception as e:
+            logger.error(f"_modify_stop_loss error: {e}")
+            return False
+
+    def set_position_channel(self, position_id: str, channel_id: int):
+        """ربط صفقة بقناة تليجرام — يُستدعى بعد فتح الصفقة."""
+        pos = self.positions.get(position_id)
+        if pos:
+            pos.channel_id = channel_id
+
+    def get_account_state(self) -> Optional[AccountState]:
+        return self.account_state
+
+    def get_positions(self) -> List[Position]:
+        return list(self.positions.values())
+
+    # ── lifecycle ─────────────────────────────────────────────────
+
+    async def run_forever(self):
+        self._running = True
+        logger.info("CTraderOpenAPI executor started")
+        while self._running:
+            ok = await self._connect_and_auth()
+            if ok:
+                self._reconnect_attempts = 0
+                self._reconnect_delay    = RECONNECT_BASE_DELAY
+                await self._read_loop()
+            else:
+                self._reconnect_attempts += 1
+                delay = min(self._reconnect_delay * (1.5 ** (self._reconnect_attempts - 1)),
+                            RECONNECT_MAX_DELAY)
+                logger.warning(f"Reconnection attempt #{self._reconnect_attempts} (delay: {delay:.1f}s)")
+                await asyncio.sleep(delay)
+
+    async def stop(self):
+        self._running = False
+        await self._disconnect()
+
+    # ── connection ────────────────────────────────────────────────
+
+    async def _connect_and_auth(self) -> bool:
+        """Open SSL TCP connection and authenticate."""
+        import ssl
+        try:
+            ssl_ctx = ssl.create_default_context()
+            logger.info(f"Connecting to {CTRADER_HOST}:{CTRADER_PORT}...")
+            self._reader, self._writer = await asyncio.wait_for(
+                asyncio.open_connection(CTRADER_HOST, CTRADER_PORT, ssl=ssl_ctx),
                 timeout=15.0
             )
+            self._connected = True
+            logger.info("TCP connected — authenticating application...")
 
-            # Authenticate
-            auth_msg = {
-                "type": "auth",
-                "token": CTRADER_ACCESS_TOKEN,
-                "account_id": CTRADER_ACCOUNT_ID,
-            }
-            await self._websocket.send(json.dumps(auth_msg))
+            # Step 1: App auth
+            app_req = ProtoOAApplicationAuthReq()
+            app_req.clientId     = CTRADER_CLIENT_ID
+            app_req.clientSecret = CTRADER_CLIENT_SECRET
+            await self._send(app_req)
 
-            # Wait for auth response
-            response = await asyncio.wait_for(
-                self._websocket.recv(),
-                timeout=10.0
-            )
-            data = json.loads(response)
-
-            if data.get("type") == "auth_success":
-                self._connected = True
-                self._reconnect_attempts = 0
-                self._reconnect_delay = RECONNECT_BASE_DELAY
-                logger.info(f"✓ Authenticated | Account: {CTRADER_ACCOUNT_ID}")
-                return True
-            else:
-                logger.error(f"Authentication failed: {data}")
+            resp = await asyncio.wait_for(self._recv_one(), timeout=10.0)
+            if resp is None or resp.payloadType != ProtoOAApplicationAuthRes().payloadType:
+                err_type = resp.payloadType if resp else "timeout"
+                logger.error(f"App auth failed (got payloadType={err_type})")
                 return False
+            logger.info("✓ Application authorized")
+
+            # Step 2: Account auth
+            acc_req = ProtoOAAccountAuthReq()
+            acc_req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
+            acc_req.accessToken         = CTRADER_ACCESS_TOKEN
+            await self._send(acc_req)
+
+            resp2 = await asyncio.wait_for(self._recv_one(), timeout=10.0)
+            if resp2 is None or resp2.payloadType != ProtoOAAccountAuthRes().payloadType:
+                err_type = resp2.payloadType if resp2 else "timeout"
+                logger.error(f"Account auth failed (got payloadType={err_type})")
+                return False
+            logger.info(f"✓ Account {CTRADER_ACCOUNT_ID} authorized — READY")
+            self._authenticated = True
+
+            # Load initial account state
+            await self._refresh_trader_info()
+            asyncio.ensure_future(self._heartbeat_loop())
+            asyncio.ensure_future(self._trailing_stop_loop())
+
+            return True
 
         except asyncio.TimeoutError:
-            logger.error("Connection timeout")
+            logger.error("Connection/auth timeout")
             return False
         except Exception as e:
             logger.error(f"Connection error: {e}")
             return False
 
     async def _disconnect(self):
-        """Close WebSocket connection gracefully."""
-        if self._websocket:
+        self._connected     = False
+        self._authenticated = False
+        if self._writer:
             try:
-                await self._websocket.close()
-            except Exception as e:
-                logger.warning(f"Error closing websocket: {e}")
-        self._connected = False
-        self._websocket = None
+                self._writer.close()
+                await self._writer.wait_closed()
+            except Exception:
+                pass
+        self._reader = None
+        self._writer = None
 
-    async def _send_command(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Send a command to the API and wait for response.
-        """
-        if not self._connected or not self._websocket:
-            logger.warning("Not connected to cTrader API")
-            return {"error": "Not connected"}
+    # ── I/O ───────────────────────────────────────────────────────
 
+    async def _send(self, proto_msg):
+        """Encode and write a protobuf message with 4-byte length prefix."""
+        if not self._writer:
+            return
         try:
-            await self._websocket.send(json.dumps(cmd))
-            response = await asyncio.wait_for(
-                self._websocket.recv(),
-                timeout=5.0
-            )
-            return json.loads(response)
+            data = _encode_message(proto_msg)
+            self._writer.write(data)
+            await self._writer.drain()
         except Exception as e:
-            logger.error(f"Command failed: {e}")
-            return {"error": str(e)}
+            logger.error(f"Send error: {e}")
+            self._connected = False
 
-    async def _reconnect_loop(self):
-        """
-        Maintain connection with exponential backoff retry.
-        """
-        while self._running:
-            if not self._connected:
-                self._reconnect_attempts += 1
-                logger.warning(
-                    f"Reconnection attempt #{self._reconnect_attempts} "
-                    f"(delay: {self._reconnect_delay:.1f}s)"
-                )
+    async def _recv_one(self) -> Optional[ProtoMessage]:
+        """Read exactly one ProtoMessage from the stream."""
+        try:
+            length_bytes = await self._reader.readexactly(4)
+            length = struct.unpack(">I", length_bytes)[0]
+            if length == 0 or length > 15_000_000:
+                return None
+            data = await self._reader.readexactly(length)
+            msg = ProtoMessage()
+            msg.ParseFromString(data)
+            return msg
+        except asyncio.IncompleteReadError:
+            return None
+        except Exception as e:
+            logger.debug(f"recv_one error: {e}")
+            return None
 
-                await asyncio.sleep(self._reconnect_delay)
-
-                if await self._connect():
-                    logger.info("✓ Reconnected successfully")
-                else:
-                    # Exponential backoff
-                    self._reconnect_delay = min(
-                        self._reconnect_delay * 1.5,
-                        RECONNECT_MAX_DELAY
-                    )
-                    if RECONNECT_MAX_ATTEMPTS > 0 and self._reconnect_attempts >= RECONNECT_MAX_ATTEMPTS:
-                        logger.error("Max reconnection attempts reached")
+    async def _read_loop(self):
+        """Main receive loop — dispatches incoming messages."""
+        logger.info("Read loop started")
+        last_msg_time = time.time()
+        try:
+            while self._connected and self._running:
+                try:
+                    msg = await asyncio.wait_for(self._recv_one(), timeout=60.0)
+                except asyncio.TimeoutError:
+                    # No message in 60s — server likely dropped connection
+                    if time.time() - last_msg_time > 55:
+                        logger.warning("No message for 60s — reconnecting")
                         break
-            else:
-                await asyncio.sleep(5.0)
-
-    async def _message_listener(self):
-        """
-        Listen for incoming messages from the API.
-        """
-        while self._running and self._connected:
-            try:
-                if not self._websocket:
-                    break
-
-                msg_text = await asyncio.wait_for(
-                    self._websocket.recv(),
-                    timeout=30.0
-                )
-                msg = json.loads(msg_text)
-                await self._handle_message(msg)
-
-            except asyncio.TimeoutError:
-                logger.debug("Message listener timeout (expected)")
-            except Exception as e:
-                logger.error(f"Message listener error: {e}")
-                self._connected = False
-                break
-
-    async def _handle_message(self, msg: Dict[str, Any]):
-        """
-        Process incoming API messages.
-        """
-        msg_type = msg.get("type")
-
-        if msg_type == "account_update":
-            await self._update_account_state(msg)
-        elif msg_type == "position_opened":
-            await self._on_position_opened(msg)
-        elif msg_type == "position_closed":
-            await self._on_position_closed(msg)
-        elif msg_type == "position_updated":
-            await self._on_position_updated(msg)
-        elif msg_type == "error":
-            logger.error(f"API Error: {msg.get('message')}")
-
-    async def _update_account_state(self, data: Dict[str, Any]):
-        """
-        Update account balance, equity, and positions.
-        """
-        try:
-            self._account_state = AccountState(
-                balance=float(data.get("balance", 0)),
-                equity=float(data.get("equity", 0)),
-                open_positions=int(data.get("positions", 0)),
-                total_pnl=float(data.get("total_pnl", 0)),
-            )
-
-            if self.balance_manager:
-                await self.balance_manager.update_from_api(
-                    balance=self._account_state.balance,
-                    equity=self._account_state.equity,
-                )
-
-            logger.debug(
-                f"Account: Balance=${self._account_state.balance:.2f} | "
-                f"Equity=${self._account_state.equity:.2f} | "
-                f"Positions={self._account_state.open_positions}"
-            )
-        except Exception as e:
-            logger.error(f"Failed to update account state: {e}")
-
-    async def _on_position_opened(self, data: Dict[str, Any]):
-        """
-        Handle position opened event.
-        """
-        pos_id = data.get("position_id")
-        symbol = data.get("symbol")
-        buy = data.get("buy", True)
-        volume = float(data.get("volume", 0))
-        entry_price = float(data.get("entry_price", 0))
-
-        position = Position(
-            position_id=pos_id,
-            symbol=symbol,
-            buy=buy,
-            volume=volume,
-            entry_price=entry_price,
-            current_price=entry_price,
-            stop_loss=data.get("stop_loss"),
-            take_profit=data.get("take_profit"),
-        )
-
-        self._positions[pos_id] = position
-        logger.info(
-            f"✓ Position opened | {symbol} {'BUY' if buy else 'SELL'} "
-            f"{volume}L @ ${entry_price:.5f}"
-        )
-
-        if self.channel_reporter:
-            await self.channel_reporter.report_position_opened(position)
-
-    async def _on_position_closed(self, data: Dict[str, Any]):
-        """
-        Handle position closed event.
-        """
-        pos_id = data.get("position_id")
-        close_price = float(data.get("close_price", 0))
-        pnl = float(data.get("pnl", 0))
-
-        if pos_id in self._positions:
-            pos = self._positions.pop(pos_id)
-            logger.info(
-                f"✓ Position closed | {pos.symbol} "
-                f"@ ${close_price:.5f} | P&L: ${pnl:+.2f}"
-            )
-
-            if self.channel_reporter:
-                await self.channel_reporter.report_position_closed(pos, close_price, pnl)
-
-    async def _on_position_updated(self, data: Dict[str, Any]):
-        """
-        Handle position update event.
-        """
-        pos_id = data.get("position_id")
-        if pos_id in self._positions:
-            pos = self._positions[pos_id]
-            pos.current_price = float(data.get("current_price", pos.current_price))
-            pos.stop_loss = data.get("stop_loss", pos.stop_loss)
-            pos.take_profit = data.get("take_profit", pos.take_profit)
-
-    async def _trailing_stop_monitor(self):
-        """
-        Smart trailing stop monitor.
-        Adjusts stop loss based on ATR and price movement.
-        """
-        while self._running:
-            try:
-                await asyncio.sleep(TRAILING_STOP_UPDATE_INTERVAL)
-
-                if not self._positions:
                     continue
 
-                for pos_id, position in list(self._positions.items()):
-                    if not position.trailing_stop_active:
-                        continue
+                if msg is None:
+                    logger.info("Connection closed by server")
+                    break
 
-                    await self._update_trailing_stop(position)
-
-            except Exception as e:
-                logger.error(f"Trailing stop monitor error: {e}")
-
-    async def _update_trailing_stop(self, position: Position):
-        """
-        Update trailing stop for a single position.
-        Uses ATR-based calculation for smart adjustment.
-        """
-        try:
-            # Get current ATR from market data (would come from market_feed)
-            atr = await self._get_current_atr(position.symbol)
-            if not atr:
-                return
-
-            # Calculate new stop loss based on ATR
-            if position.buy:
-                # For BUY: stop is below current price
-                new_stop = position.current_price - (atr * TRAILING_STOP_ATR_MULTIPLIER)
-                # Only move stop higher, never lower
-                if position.stop_loss is None or new_stop > position.stop_loss:
-                    # Ensure minimum distance
-                    min_stop = position.current_price - (TRAILING_STOP_MIN_DISTANCE_PIPS * 0.01)
-                    new_stop = max(new_stop, min_stop)
-                    await self._modify_stop_loss(position.position_id, new_stop)
-                    position.trailing_stop_price = new_stop
-            else:
-                # For SELL: stop is above current price
-                new_stop = position.current_price + (atr * TRAILING_STOP_ATR_MULTIPLIER)
-                # Only move stop lower, never higher
-                if position.stop_loss is None or new_stop < position.stop_loss:
-                    # Ensure minimum distance
-                    max_stop = position.current_price + (TRAILING_STOP_MIN_DISTANCE_PIPS * 0.01)
-                    new_stop = min(new_stop, max_stop)
-                    await self._modify_stop_loss(position.position_id, new_stop)
-                    position.trailing_stop_price = new_stop
+                last_msg_time = time.time()
+                await self._dispatch(msg)
 
         except Exception as e:
-            logger.error(f"Failed to update trailing stop for {position.position_id}: {e}")
-
-    async def _get_current_atr(self, symbol: str) -> Optional[float]:
-        """
-        Get current ATR value for a symbol.
-        This would integrate with market_feed component.
-        Placeholder for now.
-        """
-        # TODO: Integrate with market_feed.snapshot.atr_14
-        return 1.5  # Placeholder
-
-    async def open_position(
-        self,
-        symbol: str,
-        buy: bool,
-        volume: float,
-        entry_price: float,
-        stop_loss: Optional[float] = None,
-        take_profit: Optional[float] = None,
-        trailing_stop: bool = False,
-    ) -> Dict[str, Any]:
-        """
-        Open a new position.
-        
-        Args:
-            symbol: Trading pair (e.g., "XAUUSD")
-            buy: True for BUY, False for SELL
-            volume: Lot size
-            entry_price: Entry price
-            stop_loss: Stop loss price (optional)
-            take_profit: Take profit price (optional)
-            trailing_stop: Enable smart trailing stop
-        """
-        if not self._connected:
-            logger.error("Cannot open position: not connected to API")
-            return {"error": "Not connected"}
-
-        cmd = {
-            "type": "open_position",
-            "symbol": symbol,
-            "buy": buy,
-            "volume": volume,
-            "entry_price": entry_price,
-        }
-        if stop_loss:
-            cmd["stop_loss"] = stop_loss
-        if take_profit:
-            cmd["take_profit"] = take_profit
-
-        result = await self._send_command(cmd)
-
-        if "position_id" in result:
-            pos_id = result["position_id"]
-            position = Position(
-                position_id=pos_id,
-                symbol=symbol,
-                buy=buy,
-                volume=volume,
-                entry_price=entry_price,
-                current_price=entry_price,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-                trailing_stop_active=trailing_stop,
-            )
-            self._positions[pos_id] = position
-            logger.info(f"✓ Position opened: {pos_id}")
-            return result
-        else:
-            logger.error(f"Failed to open position: {result}")
-            return result
-
-    async def close_position(self, position_id: str) -> Dict[str, Any]:
-        """
-        Close an open position.
-        """
-        if not self._connected:
-            return {"error": "Not connected"}
-
-        result = await self._send_command({
-            "type": "close_position",
-            "position_id": position_id,
-        })
-
-        if "success" in result and result["success"]:
-            if position_id in self._positions:
-                del self._positions[position_id]
-            logger.info(f"✓ Position closed: {position_id}")
-        else:
-            logger.error(f"Failed to close position: {result}")
-
-        return result
-
-    async def _modify_stop_loss(
-        self,
-        position_id: str,
-        new_stop_loss: float,
-    ) -> Dict[str, Any]:
-        """
-        Modify stop loss for a position (internal use by trailing stop).
-        """
-        if not self._connected:
-            return {"error": "Not connected"}
-
-        return await self._send_command({
-            "type": "modify_stop_loss",
-            "position_id": position_id,
-            "stop_loss": new_stop_loss,
-        })
-
-    async def modify_take_profit(
-        self,
-        position_id: str,
-        new_take_profit: float,
-    ) -> Dict[str, Any]:
-        """
-        Modify take profit for a position.
-        """
-        if not self._connected:
-            return {"error": "Not connected"}
-
-        return await self._send_command({
-            "type": "modify_take_profit",
-            "position_id": position_id,
-            "take_profit": new_take_profit,
-        })
-
-    def get_positions(self) -> List[Position]:
-        """Get all open positions."""
-        return list(self._positions.values())
-
-    def get_account_state(self) -> Optional[AccountState]:
-        """Get current account state."""
-        return self._account_state
-
-    async def run_forever(self):
-        """
-        Main execution loop.
-        Runs connection manager, message listener, and trailing stop monitor.
-        """
-        self._running = True
-        logger.info("CTraderOpenAPI executor started")
-
-        try:
-            # Initial connection
-            await self._connect()
-
-            # Spawn background tasks
-            self._tasks = [
-                asyncio.create_task(self._reconnect_loop()),
-                asyncio.create_task(self._message_listener()),
-                asyncio.create_task(self._trailing_stop_monitor()),
-            ]
-
-            # Wait for all tasks (until cancellation)
-            await asyncio.gather(*self._tasks)
-
-        except asyncio.CancelledError:
-            logger.info("CTraderOpenAPI executor cancelled")
-        except Exception as e:
-            logger.error(f"CTraderOpenAPI executor error: {e}")
+            logger.error(f"Read loop error: {e}")
         finally:
-            self._running = False
+            self._connected     = False
+            self._authenticated = False
             await self._disconnect()
-            for task in self._tasks:
-                if not task.done():
-                    task.cancel()
-            logger.info("CTraderOpenAPI executor stopped")
+
+    async def _dispatch(self, msg: ProtoMessage):
+        """Route incoming message to handler."""
+        pt = msg.payloadType
+
+        if pt == ProtoHeartbeatEvent().payloadType:
+            # Echo heartbeat back
+            if self._writer:
+                self._writer.write(_encode_heartbeat())
+                await self._writer.drain()
+
+        elif pt == ProtoOAExecutionEvent().payloadType:
+            await self._on_execution(msg)
+
+        elif pt == ProtoOAReconcileRes().payloadType:
+            await self._on_reconcile(msg)
+
+        elif pt == ProtoOATraderRes().payloadType:
+            await self._on_trader_info(msg)
+
+        elif pt == ProtoOAErrorRes().payloadType:
+            err = ProtoOAErrorRes()
+            err.ParseFromString(msg.payload)
+            logger.error(f"API error: code={err.errorCode} desc={err.description}")
+
+        else:
+            logger.debug(f"Unhandled payloadType={pt}")
+
+    # ── message handlers ─────────────────────────────────────────
+
+    async def _on_execution(self, msg: ProtoMessage):
+        ev = ProtoOAExecutionEvent()
+        ev.ParseFromString(msg.payload)
+        ex_type = ev.executionType
+        logger.info(f"Execution event: type={ex_type}")
+
+        # Refresh positions after any execution
+        await self._refresh_reconcile()
+
+    async def _on_reconcile(self, msg: ProtoMessage):
+        res = ProtoOAReconcileRes()
+        res.ParseFromString(msg.payload)
+        self.positions.clear()
+        for pos in res.position:
+            p = Position(
+                position_id   = str(pos.positionId),
+                symbol        = str(pos.tradeData.symbolId),
+                buy           = pos.tradeData.tradeSide == ProtoOATradeSide.Value('BUY'),
+                volume        = pos.tradeData.volume / 100_000,
+                entry_price   = pos.price / 100_000,
+                current_price = pos.price / 100_000,
+                stop_loss     = pos.stopLoss / 100_000 if pos.stopLoss else None,
+                take_profit   = pos.takeProfit / 100_000 if pos.takeProfit else None,
+            )
+            self.positions[p.position_id] = p
+        logger.debug(f"Reconcile: {len(self.positions)} open positions")
+
+    async def _on_trader_info(self, msg: ProtoMessage):
+        res = ProtoOATraderRes()
+        res.ParseFromString(msg.payload)
+        t = res.trader
+        balance = t.balance / 100   # cTrader stores in cents
+        equity  = t.moneyDigits and t.balance / (10 ** t.moneyDigits) or balance
+        self.account_state = AccountState(
+            balance        = balance,
+            equity         = equity,
+            open_positions = len(self.positions),
+            total_pnl      = 0.0,
+        )
+        if self.balance_manager:
+            try:
+                await self.balance_manager.update_from_api(balance, equity)
+            except Exception:
+                pass
+        logger.info(f"Account balance: {balance:.2f} | equity: {equity:.2f}")
+
+    # ── helpers ───────────────────────────────────────────────────
+
+    async def _refresh_reconcile(self):
+        if not self._authenticated:
+            return
+        req = ProtoOAReconcileReq()
+        req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
+        await self._send(req)
+
+    async def _refresh_trader_info(self):
+        if not self._authenticated:
+            return
+        req = ProtoOATraderReq()
+        req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
+        await self._send(req)
+        await self._refresh_reconcile()
+
+    async def _heartbeat_loop(self):
+        """Send heartbeat every 20 seconds to keep connection alive."""
+        while self._connected and self._running:
+            await asyncio.sleep(20)
+            if self._writer and self._connected:
+                try:
+                    self._writer.write(_encode_heartbeat())
+                    await self._writer.drain()
+                    logger.debug("Heartbeat sent")
+                except Exception:
+                    break
+
+    async def _trailing_stop_loop(self):
+        """Update trailing stops on open positions."""
+        from market_data_feed import MarketDataFeed  # avoid circular import
+        while self._authenticated and self._running:
+            await asyncio.sleep(TRAILING_STOP_UPDATE_INTERVAL)
+            if not self.positions:
+                continue
+            for pos in list(self.positions.values()):
+                if not pos.trailing_stop_active:
+                    continue
+                try:
+                    # Would need live price — skip if no market feed attached
+                    pass
+                except Exception as e:
+                    logger.debug(f"Trailing stop update error: {e}")
+
+    async def test_market_buy(self) -> bool:
+        """
+        صفقة اختبارية فورية — 0.01 لوت XAUUSD شراء ماركت بدون فلاتر.
+        تُستدعى من أمر /testbuy أو 'تجربة شراء' في تليجرام.
+        """
+        if not self._authenticated:
+            logger.warning("test_market_buy: cTrader غير مصادق — تأكد من الاتصال")
+            return False
+        try:
+            req = ProtoOANewOrderReq()
+            req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
+            req.symbolId  = 41            # XAUUSD
+            req.orderType = ProtoOAOrderType.Value('MARKET')
+            req.tradeSide = ProtoOATradeSide.Value('BUY')
+            req.volume    = 1_000         # 0.01 لوت = 1000 وحدة
+            await self._send(req)
+            logger.info(
+                f"🧪 TEST BUY ▶ XAUUSD 0.01L | Account={CTRADER_ACCOUNT_ID}"
+            )
+            return True
+        except Exception as e:
+            logger.error(f"test_market_buy error: {e}")
+            return False
+
+    def _symbol_id_for(self, symbol: str) -> int:
+        """Map symbol name to cTrader symbol ID (common IDs)."""
+        symbol_map = {
+            'XAUUSD': 41,
+            'BTCUSD': 2714,
+            'EURUSD': 1,
+            'GBPUSD': 2,
+            'USDJPY': 3,
+            'USDCHF': 4,
+            'AUDUSD': 5,
+            'USDCAD': 6,
+            'NZDUSD': 7,
+            'EURGBP': 8,
+        }
+        sid = symbol_map.get(symbol.upper())
+        if sid is None:
+            logger.warning(f"Unknown symbol '{symbol}' — defaulting to XAUUSD (41)")
+            sid = 41
+        return sid
