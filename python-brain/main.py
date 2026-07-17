@@ -137,10 +137,13 @@ async def main():
     )
 
     analyzer = MarketAnalyzer(
-        signal_queue    = signal_queue,
-        news_queue      = news_queue,
-        validated_queue = validated_queue,
-        balance_manager = balance_manager,
+        signal_queue     = signal_queue,
+        news_queue       = news_queue,
+        validated_queue  = validated_queue,
+        balance_manager  = balance_manager,
+        news_feed        = news_feed,        # فلتر الأخبار الاقتصادية
+        channel_reporter = channel_reporter, # إرسال تقارير الرفض
+        market_feed      = market_feed,      # بيانات RSI/ATR اللحظية
     )
 
     bridge = ExecutionBridge(

@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 # ──────────────────────────────────────────────
 
 NEWS_API_KEY: Optional[str] = os.getenv("NEWS_API_KEY") or os.getenv("FINNHUB_API_KEY")
-NEWS_WINDOW_MIN: int = int(os.getenv("NEWS_WINDOW_MIN", "30"))
+NEWS_WINDOW_MIN: int = int(os.getenv("NEWS_WINDOW_MIN", "15"))  # نافذة الحظر ±15 دقيقة
 NEWS_REFRESH_MIN: int = int(os.getenv("NEWS_REFRESH_MIN", "15"))
 FINNHUB_BASE = "https://finnhub.io/api/v1"
 

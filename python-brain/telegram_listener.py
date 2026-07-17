@@ -258,19 +258,23 @@ class TelegramListener:
             )
             return
 
+        # حاول الحصول على اسم القناة لإضافته لتقارير الرفض
+        source_name = await self._get_chat_name(chat_id)
+
         signal_dict = {
-            "symbol":              parsed.symbol,
-            "buy":                 parsed.side == "BUY",
-            "side":                parsed.side,
-            "entry_price":         parsed.entry_price,
-            "stop_loss":           parsed.stop_loss,
-            "take_profit":         parsed.take_profit,
-            "format_type":         parsed.format_type,
-            "raw_message":         parsed.raw_message,
-            "telegram_message_id": msg_id,
-            "telegram_chat_id":    chat_id,
-            "reply_to_message_id": reply_to_id,
-            "received_at":         datetime.now(timezone.utc).isoformat(),
+            "symbol":               parsed.symbol,
+            "buy":                  parsed.side == "BUY",
+            "side":                 parsed.side,
+            "entry_price":          parsed.entry_price,
+            "stop_loss":            parsed.stop_loss,
+            "take_profit":          parsed.take_profit,
+            "format_type":          parsed.format_type,
+            "raw_message":          parsed.raw_message,
+            "telegram_message_id":  msg_id,
+            "telegram_chat_id":     chat_id,
+            "source_channel_name":  source_name,   # اسم القناة للتقارير
+            "reply_to_message_id":  reply_to_id,
+            "received_at":          datetime.now(timezone.utc).isoformat(),
         }
 
         await self.signal_queue.put(signal_dict)
@@ -298,6 +302,17 @@ class TelegramListener:
         elif command == "partial_close":
             if self.be_monitor:
                 await self.be_monitor.partial_close_and_breakeven(position_id)
+
+    async def _get_chat_name(self, chat_id: int) -> str:
+        """يُحاوِل الحصول على اسم/username القناة — يُرجع chat_id كنص عند الفشل."""
+        if not self.client:
+            return f"chat:{chat_id}"
+        try:
+            entity = await self.client.get_entity(chat_id)
+            title  = getattr(entity, 'title', None) or getattr(entity, 'username', None)
+            return title or f"chat:{chat_id}"
+        except Exception:
+            return f"chat:{chat_id}"
 
     async def _reply(self, chat_id, text: str):
         """إرسال رد — يفشل بصمت إذا تعذّر الإرسال."""

@@ -109,6 +109,31 @@ class ChannelReporter:
         await self._send(msg)
         logger.info(f"✓ Reported TP{tp_num} hit")
 
+    async def report_trade_rejected(self, signal: dict, reason: str,
+                                   filter_name: str = ""):
+        """
+        تقرير فوري عند رفض أي إشارة تجارية — مع سبب الرفض الدقيق.
+        يُرسَل للمالك فور اكتشاف أي فلتر.
+        """
+        source_chat   = signal.get("telegram_chat_id", "؟")
+        source_name   = signal.get("source_channel_name", f"chat:{source_chat}")
+        raw_text      = signal.get("raw_message", "")[:300]
+        symbol        = signal.get("symbol", "؟")
+        side          = "BUY 📈" if signal.get("buy") else "SELL 📉"
+
+        msg = (
+            f"🚫 **توصية مرفوضة**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📢 **المصدر:** `{source_name}`\n"
+            f"📝 **نص الرسالة:**\n```\n{raw_text}\n```\n"
+            f"📊 **الزوج:** `{symbol}` | الاتجاه: {side}\n"
+            f"❌ **حالة التوصية:** تم الرفض\n"
+            f"⚠️ **سبب الرفض:** {reason}\n"
+            f"🕐 {self._now()}"
+        )
+        await self._send(msg)
+        logger.info(f"✓ Rejection report sent | filter={filter_name} | reason={reason}")
+
     async def report_heartbeat(self, balance: float, equity: float):
         msg = (
             f"💓 **Heartbeat**\n"
