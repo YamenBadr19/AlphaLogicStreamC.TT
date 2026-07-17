@@ -133,9 +133,11 @@ class TelegramListener:
     async def _handle_message(self, event, signals_folder_id: int, news_folder_id: int):
         """
         Route incoming messages:
-          1. Reply to a known signal → management command (BE, partial close)
-          2. Signal channel message  → parse as trading signal
-          3. News channel message    → forward to news queue
+          0. Log every received message (DEBUG MODE)
+          1. Control commands (testbuy, pause, resume, close all, BE)
+          2. Reply-based commands (close/BE on specific position)
+          3. Signal parsing (BUY/SELL/شراء/بيع)
+          4. News queue
         """
         msg = event.message
         text = msg.text or msg.message or ""
@@ -146,7 +148,25 @@ class TelegramListener:
         msg_id  = msg.id
         reply_to_id = msg.reply_to_msg_id  # None if not a reply
 
+        # ── 📡 طباعة كل رسالة واردة — مفيد للتشخيص ──────────────────────
+        logger.info(
+            f"📩 رسالة واردة | chat={chat_id} | msg={msg_id} | "
+            f"reply_to={reply_to_id} | text={text[:120]!r}"
+        )
+
         stripped = text.strip().lower()
+
+        # ── وضع Debug: طباعة تفاصيل التحليل لرسائل التداول ──────────────
+        _TRADE_KEYWORDS = ("buy", "sell", "شراء", "بيع", "long", "short",
+                           "xauusd", "gold", "ذهب")
+        _is_trade_msg = any(kw in stripped for kw in _TRADE_KEYWORDS)
+        if _is_trade_msg:
+            logger.info(
+                f"🔍 DEBUG parse | chat={chat_id} | "
+                f"signals_folder={signals_folder_id} | "
+                f"is_signals_chat={'YES' if (signals_folder_id == 0 or chat_id == signals_folder_id) else 'NO — FILTERED OUT'} | "
+                f"text={text[:200]!r}"
+            )
 
         # ── 0. أمر اختباري فوري بدون فلاتر ──────────────────────────────
         if stripped in ("/testbuy", "تجربة شراء", "/test_buy"):
@@ -209,21 +229,33 @@ class TelegramListener:
                     await self._dispatch_command(command, position_id, chat_id)
                     return
 
-        # ── 6. تحديد مصدر الرسالة (قناة إشارات أم أخبار) ───────────────
-        is_signals = (signals_folder_id == 0 or chat_id == signals_folder_id)
-        is_news    = (news_folder_id != 0 and chat_id == news_folder_id)
-
-        if is_news and not is_signals:
+        # ── 6. توجيه قنوات الأخبار ───────────────────────────────────────
+        # إذا كانت الرسالة من قناة الأخبار المحددة فقط → أخبار
+        is_news = (news_folder_id != 0 and chat_id == news_folder_id)
+        if is_news:
             await self.news_queue.put({"text": text, "chat_id": chat_id, "msg_id": msg_id})
+            logger.debug(f"→ News queue: chat={chat_id}")
             return
 
-        if not is_signals:
+        # ── فلتر القناة الاختياري ─────────────────────────────────────────
+        # signals_folder_id == 0  →  اقبل من أي قناة (الوضع الافتراضي والموصى به)
+        # signals_folder_id != 0  →  اقبل من القناة المحددة فقط + سجّل الرفض
+        if signals_folder_id != 0 and chat_id != signals_folder_id:
+            logger.warning(
+                f"⚠️ رسالة من قناة غير مُفعَّلة: chat={chat_id} "
+                f"(SIGNALS_FOLDER_ID={signals_folder_id}) — "
+                f"اضبط SIGNALS_FOLDER_ID=0 لقبول جميع القنوات | "
+                f"text={text[:60]!r}"
+            )
             return
 
         # ── 7. تحليل الإشارة التجارية ────────────────────────────────────
+        logger.info(f"🔎 محاولة تحليل إشارة | chat={chat_id} | text={text[:100]!r}")
         parsed = signal_parser.parse(text, reply_to_id=reply_to_id)
         if not parsed:
-            logger.debug(f"No signal: {text[:80]!r}")
+            logger.info(
+                f"⚪ لم تُتعرَّف كإشارة | chat={chat_id} | text={text[:100]!r}"
+            )
             return
 
         signal_dict = {

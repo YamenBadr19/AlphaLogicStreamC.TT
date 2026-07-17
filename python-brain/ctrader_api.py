@@ -168,14 +168,27 @@ class CTraderOpenAPI:
     async def execute_signal(self, signal) -> bool:
         """Place a market order from an incoming trading signal."""
         if not self._authenticated:
-            logger.warning("cTrader not authenticated — skipping order")
+            logger.error(
+                "❌ cTrader NOT authenticated — لا يمكن إرسال الأمر\n"
+                f"  connected={self._connected} | account={CTRADER_ACCOUNT_ID} | host={CTRADER_HOST}"
+            )
             return False
         try:
-            symbol_id = self._symbol_id_for(getattr(signal, 'symbol', 'XAUUSD'))
-            side      = (ProtoOATradeSide.Value('BUY')
-                         if getattr(signal, 'side', 'BUY').upper() == 'BUY'
+            symbol   = getattr(signal, 'symbol', 'XAUUSD')
+            side_str = getattr(signal, 'side', 'BUY').upper()
+            vol_lots = getattr(signal, 'volume', 0.01)
+            sl       = getattr(signal, 'stop_loss', None)
+            tp       = getattr(signal, 'take_profit', None)
+
+            symbol_id = self._symbol_id_for(symbol)
+            side      = (ProtoOATradeSide.Value('BUY') if side_str == 'BUY'
                          else ProtoOATradeSide.Value('SELL'))
-            volume    = int(getattr(signal, 'volume', 0.01) * 100_000)  # lots → cTrader units
+            volume    = int(vol_lots * 100_000)
+
+            logger.info(
+                f"▶ إرسال أمر | {symbol} {side_str} {vol_lots:.2f}L "
+                f"SL={sl} TP={tp} | symbolId={symbol_id} | account={CTRADER_ACCOUNT_ID}"
+            )
 
             req = ProtoOANewOrderReq()
             req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
@@ -184,21 +197,23 @@ class CTraderOpenAPI:
             req.tradeSide = side
             req.volume    = volume
 
-            sl = getattr(signal, 'stop_loss', None)
-            tp = getattr(signal, 'take_profit', None)
             if sl:
-                req.stopLoss      = int(sl * 100_000)
+                req.stopLoss         = int(sl * 100_000)
                 req.trailingStopLoss = False
             if tp:
-                req.takeProfit    = int(tp * 100_000)
+                req.takeProfit = int(tp * 100_000)
 
             await self._send(req)
-            logger.info(f"▶ Order sent | {getattr(signal, 'symbol','?')} "
-                        f"{'BUY' if side == 1 else 'SELL'} {volume/100_000:.2f}L "
-                        f"SL={sl} TP={tp}")
+            logger.info(f"✅ أمر أُرسل بنجاح — بانتظار تأكيد execution event")
             return True
         except Exception as e:
-            logger.error(f"execute_signal error: {e}")
+            logger.error(
+                f"❌ execute_signal FAILED: {e}\n"
+                f"  symbol={getattr(signal,'symbol','?')} "
+                f"side={getattr(signal,'side','?')} "
+                f"authenticated={self._authenticated} connected={self._connected}",
+                exc_info=True
+            )
             return False
 
     async def close_position(self, position_id: str) -> bool:
