@@ -18,10 +18,86 @@ from pathlib import Path
 logger = logging.getLogger('signal_queue')
 
 
+class _AsyncAuditWriter:
+    """
+    Non-blocking audit log writer.
+
+    Uses an asyncio.Queue as an in-memory buffer and a single background
+    task to flush entries to disk.  The hot execution path only enqueues
+    a dict — no blocking file I/O occurs in the async event loop.
+
+    Usage:
+        writer = _AsyncAuditWriter(path)
+        await writer.start()        # start background flusher
+        await writer.enqueue(entry) # non-blocking put
+        await writer.stop()         # flush remaining + cancel task
+    """
+
+    def __init__(self, path: Path, maxsize: int = 500) -> None:
+        self._path  = path
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
+        self._task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        """Start the background writer task."""
+        self._task = asyncio.ensure_future(self._writer_loop())
+
+    async def enqueue(self, entry: dict) -> None:
+        """
+        Put an entry into the write queue.
+        If the queue is full, the entry is dropped and a warning is logged
+        (prefer losing an audit record over stalling execution).
+        """
+        try:
+            self._queue.put_nowait(entry)
+        except asyncio.QueueFull:
+            logger.warning("Audit queue full — dropping entry for %s", entry.get("symbol", "?"))
+
+    async def stop(self) -> None:
+        """Drain the queue and cancel the writer task."""
+        if self._task:
+            # Allow remaining entries to flush (up to 2 seconds)
+            try:
+                await asyncio.wait_for(self._queue.join(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    async def _writer_loop(self) -> None:
+        """Background coroutine: dequeue and append to audit file."""
+        while True:
+            try:
+                entry = await self._queue.get()
+                try:
+                    line = json.dumps(entry, default=str) + "\n"
+                    # Run the blocking open+write in the default executor so the
+                    # event loop stays free.
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, self._append_line, line)
+                except Exception as exc:
+                    logger.error("Audit write error: %s", exc)
+                finally:
+                    self._queue.task_done()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error("Audit writer loop error: %s", exc)
+
+    def _append_line(self, line: str) -> None:
+        """Blocking helper — called from executor thread."""
+        with self._path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+
+
 class ExecutionBridge:
     """
     Relay validated signals to execution engine.
-    Maintains audit log of all executions.
+    Maintains audit log of all executions via a non-blocking async writer.
     """
 
     def __init__(self, validated_queue=None, fix_executor=None, channel_reporter=None):
@@ -31,12 +107,14 @@ class ExecutionBridge:
         self._executed = 0
         self._rejected = 0
         self._audit_log = Path("signal_audit.jsonl")
+        self._writer = _AsyncAuditWriter(self._audit_log)
         logger.info("ExecutionBridge initialized")
 
     async def relay_loop(self):
         """
         Relay signals from queue to executor.
         """
+        await self._writer.start()
         logger.info("ExecutionBridge relay started")
         while True:
             try:
@@ -73,13 +151,9 @@ class ExecutionBridge:
 
             if 'position_id' in result:
                 self._executed += 1
-                # Log to audit file
                 signal['relay_ts'] = datetime.now(timezone.utc).isoformat()
                 signal['relay_status'] = 'executed'
-                self._audit_log.write_text(
-                    json.dumps(signal) + "\n",
-                    mode='a'
-                )
+                await self._writer.enqueue(signal)
                 logger.info(f"✓ Signal executed: {result['position_id']}")
             else:
                 self._rejected += 1

@@ -274,13 +274,20 @@ class NewsFeed:
     def status(self) -> dict:
         with self._lock:
             high_count = sum(1 for e in self._events if e.is_high_impact)
+            # Compute is_blocked inline (without calling is_high_impact_window)
+            # to avoid re-acquiring the non-reentrant lock.
+            now = datetime.now(timezone.utc)
+            is_blocked = any(
+                e.is_high_impact and -NEWS_WINDOW_MIN <= (e.event_time - now).total_seconds() / 60 <= NEWS_WINDOW_MIN
+                for e in self._events
+            )
             return {
                 "mode": self._mode,
                 "news_api_key_present": bool(NEWS_API_KEY),
                 "last_refresh": self._last_refresh.isoformat() if self._last_refresh else None,
                 "total_events": len(self._events),
                 "high_impact_events": high_count,
-                "is_blocked": self.is_high_impact_window(),
+                "is_blocked": is_blocked,
                 "window_minutes": NEWS_WINDOW_MIN,
             }
 

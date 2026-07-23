@@ -25,20 +25,44 @@ Coroutines running in parallel (11 total):
 
 import asyncio
 import logging
+import logging.handlers
+import queue
 import sys
 import os
 import time
 from pathlib import Path
 
 log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
+
+# ── Non-blocking logging setup ──────────────────────────────────────────────
+# Standard FileHandler and StreamHandler write synchronously, which can block
+# the asyncio event loop when many coroutines log at high frequency.
+#
+# Solution: use logging.handlers.QueueHandler to push records into an in-memory
+# queue immediately (non-blocking), and a QueueListener running on a dedicated
+# background thread to perform the actual I/O.
+_log_queue: queue.Queue = queue.Queue(maxsize=10_000)
+_queue_handler = logging.handlers.QueueHandler(_log_queue)
+
+_file_handler   = logging.FileHandler('gold_blueprint.log')
+_stream_handler = logging.StreamHandler(sys.stdout)
+_formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(name)-16s: %(message)s')
+_file_handler.setFormatter(_formatter)
+_stream_handler.setFormatter(_formatter)
+
 logging.basicConfig(
     level=getattr(logging, log_level, logging.INFO),
-    format='%(asctime)s [%(levelname)s] %(name)-16s: %(message)s',
-    handlers=[
-        logging.FileHandler('gold_blueprint.log'),
-        logging.StreamHandler(sys.stdout),
-    ],
+    handlers=[_queue_handler],
 )
+
+_queue_listener = logging.handlers.QueueListener(
+    _log_queue,
+    _file_handler,
+    _stream_handler,
+    respect_handler_level=True,
+)
+_queue_listener.start()
+
 logger = logging.getLogger('main')
 
 from market_data_feed  import MarketDataFeed
@@ -207,6 +231,7 @@ async def main():
         stats = bridge.stats()
         logger.info(f"Session stats: {stats}")
         logger.info("Gold Blueprint Brain — shutdown complete")
+        _queue_listener.stop()
 
 
 if __name__ == "__main__":

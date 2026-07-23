@@ -10,6 +10,7 @@ New in v5.0:
 
 import asyncio
 import logging
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 from asyncio import Queue
@@ -17,6 +18,13 @@ from asyncio import Queue
 from signal_parser import signal_parser, command_parser
 
 logger = logging.getLogger("telegram")
+
+# Maximum number of telegram_message_id → position_id mappings to keep in memory.
+# Oldest entries are evicted when the limit is reached.
+_POSITION_META_MAXSIZE = 500
+
+# Maximum number of chat-name entries to cache.
+_CHAT_NAME_CACHE_MAXSIZE = 200
 
 
 class TelegramListener:
@@ -43,9 +51,12 @@ class TelegramListener:
         self.client = None
         self._running = False
 
-        # Maps Telegram message_id → cTrader position_id
-        # Persisted in memory; survives reconnects within the same process
-        self._position_meta: Dict[int, str] = {}
+        # Maps Telegram message_id → cTrader position_id.
+        # Bounded OrderedDict: oldest entries evicted when _POSITION_META_MAXSIZE is exceeded.
+        self._position_meta: OrderedDict[int, str] = OrderedDict()
+
+        # Cache for chat/entity names to avoid repeated Telethon lookups.
+        self._chat_name_cache: OrderedDict[int, str] = OrderedDict()
 
         logger.info("TelegramListener v5.0 initialized")
 
@@ -53,8 +64,13 @@ class TelegramListener:
         """
         Called by the execution bridge after a position is opened.
         Links the originating Telegram message to the cTrader position.
+        Evicts the oldest entry when the bounded cache is full.
         """
         self._position_meta[telegram_message_id] = position_id
+        self._position_meta.move_to_end(telegram_message_id)
+        while len(self._position_meta) > _POSITION_META_MAXSIZE:
+            evicted_id, evicted_pos = self._position_meta.popitem(last=False)
+            logger.debug("_position_meta: evicted oldest entry msg_id=%d pos_id=%s", evicted_id, evicted_pos)
         logger.info(f"Registered: msg_id={telegram_message_id} → pos_id={position_id}")
 
     def get_position_for_message(self, telegram_message_id: int) -> Optional[str]:
@@ -304,15 +320,33 @@ class TelegramListener:
                 await self.be_monitor.partial_close_and_breakeven(position_id)
 
     async def _get_chat_name(self, chat_id: int) -> str:
-        """يُحاوِل الحصول على اسم/username القناة — يُرجع chat_id كنص عند الفشل."""
+        """
+        Return the name/username of a chat, caching results to avoid
+        repeated Telethon entity lookups on every signal.
+        The cache is bounded to _CHAT_NAME_CACHE_MAXSIZE entries (LRU-style eviction).
+        """
+        # Return cached result if available
+        if chat_id in self._chat_name_cache:
+            self._chat_name_cache.move_to_end(chat_id)
+            return self._chat_name_cache[chat_id]
+
         if not self.client:
             return f"chat:{chat_id}"
+
         try:
             entity = await self.client.get_entity(chat_id)
             title  = getattr(entity, 'title', None) or getattr(entity, 'username', None)
-            return title or f"chat:{chat_id}"
+            name   = title or f"chat:{chat_id}"
         except Exception:
-            return f"chat:{chat_id}"
+            name = f"chat:{chat_id}"
+
+        # Store in cache with eviction
+        self._chat_name_cache[chat_id] = name
+        self._chat_name_cache.move_to_end(chat_id)
+        while len(self._chat_name_cache) > _CHAT_NAME_CACHE_MAXSIZE:
+            self._chat_name_cache.popitem(last=False)
+
+        return name
 
     async def _reply(self, chat_id, text: str):
         """إرسال رد — يفشل بصمت إذا تعذّر الإرسال."""
