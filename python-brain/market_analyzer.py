@@ -21,6 +21,8 @@ from asyncio import Queue
 from typing import Dict, Any, Optional, Tuple
 from datetime import datetime, timezone
 
+from smart_filter_engine import SmartFilterEngine
+
 logger = logging.getLogger('analyzer')
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -59,6 +61,7 @@ class MarketAnalyzer:
         self.market_feed     = market_feed
 
         self._market_data: Dict[str, Any] = {}
+        self._smart_filter = SmartFilterEngine()
 
         logger.info(
             f"MarketAnalyzer initialized | "
@@ -104,6 +107,7 @@ class MarketAnalyzer:
             self._f4_spread,
             self._f5_risk_reward,
             self._f6_balance,
+            self._f7_smart_filter,
         ]
 
         for f in filters:
@@ -285,6 +289,29 @@ class MarketAnalyzer:
             )
 
         return True, "", "balance_filter"
+
+    # ── الفلتر 7: SmartFilterEngine ──────────────────────────────
+
+    def _f7_smart_filter(self, s: dict) -> Tuple[bool, str, str]:
+        """
+        Asset-specific smart filter — routes to metal/crypto/equity logic
+        based on the signal symbol. Fails open when external providers are
+        unavailable.
+        """
+        result = self._smart_filter.evaluate(
+            signal=s,
+            market_context=self._market_data,
+            news_context=self.news_feed,
+        )
+
+        if not result.passed:
+            return (
+                False,
+                result.reason,
+                result.filter_name,
+            )
+
+        return True, "", result.filter_name
 
     # ── إرسال تقرير الرفض ────────────────────────────────────────
 

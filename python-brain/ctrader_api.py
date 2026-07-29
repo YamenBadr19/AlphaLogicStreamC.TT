@@ -160,6 +160,12 @@ class CTraderOpenAPI:
         self.positions: Dict[str, Position]   = {}
         self.account_state: Optional[AccountState] = None
         self._pending: Dict[str, asyncio.Future] = {}  # clientMsgId → Future
+        self._bg_tasks: List[asyncio.Task] = []        # tracked background tasks
+
+        # Reconcile rate-limiting: avoid sending multiple reconcile requests
+        # within a short window when several execution events arrive in bursts.
+        self._last_reconcile_time: float = 0.0
+        self._reconcile_min_interval: float = 2.0  # seconds
 
         logger.info(f"CTraderOpenAPI initialized | Mode: {CTRADER_MODE} | Host: {CTRADER_HOST}")
 
@@ -417,8 +423,9 @@ class CTraderOpenAPI:
 
             # Load initial account state
             await self._refresh_trader_info()
-            asyncio.ensure_future(self._heartbeat_loop())
-            asyncio.ensure_future(self._trailing_stop_loop())
+            # Track background tasks so they can be cancelled on disconnect
+            self._bg_tasks.append(asyncio.ensure_future(self._heartbeat_loop()))
+            self._bg_tasks.append(asyncio.ensure_future(self._trailing_stop_loop()))
 
             return True
 
@@ -432,6 +439,15 @@ class CTraderOpenAPI:
     async def _disconnect(self):
         self._connected     = False
         self._authenticated = False
+        # Cancel all background tasks spawned during this connection
+        for task in self._bg_tasks:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._bg_tasks.clear()
         if self._writer:
             try:
                 self._writer.close()
@@ -581,6 +597,12 @@ class CTraderOpenAPI:
     async def _refresh_reconcile(self):
         if not self._authenticated:
             return
+        # Rate-limit: skip if a reconcile was sent within the minimum interval
+        now = time.monotonic()
+        if now - self._last_reconcile_time < self._reconcile_min_interval:
+            logger.debug("_refresh_reconcile: rate-limited (last=%.1fs ago)", now - self._last_reconcile_time)
+            return
+        self._last_reconcile_time = now
         req = ProtoOAReconcileReq()
         req.ctidTraderAccountId = CTRADER_ACCOUNT_ID
         await self._send(req)
