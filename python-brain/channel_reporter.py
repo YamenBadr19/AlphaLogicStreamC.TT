@@ -134,34 +134,26 @@ class ChannelReporter:
         await self._send(msg)
         logger.info(f"✓ Rejection report sent | filter={filter_name} | reason={reason}")
 
-    async def report_raw_signal(self, signal: dict):
+    async def report_bypass_executed(self, signal: dict):
         """
-        Forward every parsed signal to the test channel WITHOUT any filters.
-        Called immediately after parsing in TelegramListener so that all
-        incoming signals are visible regardless of filter outcome.
+        تأكيد تنفيذ إشارة قادمة من قناة الاختبار — تجاوزت جميع الفلاتر.
+        يُرسَل للقناة فور إحالة الإشارة لقائمة التنفيذ مباشرةً.
         """
-        source_name = signal.get("source_channel_name",
-                                 f"chat:{signal.get('telegram_chat_id', '؟')}")
-        symbol      = signal.get("symbol", "؟")
-        side        = "BUY 📈" if signal.get("buy") else "SELL 📉"
-        entry       = signal.get("entry_price", 0)
-        sl          = signal.get("stop_loss",   0)
-        tp          = signal.get("take_profit", 0)
-        raw_text    = signal.get("raw_message", "")[:300]
-        fmt         = signal.get("format_type", "")
-
+        symbol   = signal.get("symbol", "؟")
+        side     = "BUY 📈" if signal.get("buy") else "SELL 📉"
+        entry    = signal.get("entry_price", 0)
+        sl       = signal.get("stop_loss",   0)
+        tp       = signal.get("take_profit", 0)
         msg = (
-            f"📡 **إشارة واردة (بدون فلاتر)**\n"
+            f"🟣 **تنفيذ فوري — بدون قيود**\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📢 **المصدر:** `{source_name}`\n"
             f"📊 **الزوج:** `{symbol}` | {side}\n"
             f"💰 **الدخول:** `{entry:.5g}` | SL: `{sl:.5g}` | TP: `{tp:.5g}`\n"
-            f"🗂 **الصيغة:** `{fmt}`\n"
-            f"📝 **النص:**\n```\n{raw_text}\n```\n"
+            f"✅ الإشارة من قناة الاختبار — تجاوزت الفلاتر مباشرةً\n"
             f"🕐 {self._now()}"
         )
         await self._send(msg)
-        logger.info("✓ Raw signal forwarded to test channel")
+        logger.info("✓ Bypass execution confirmation sent")
 
     async def report_heartbeat(self, balance: float, equity: float):
         msg = (
