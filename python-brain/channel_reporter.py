@@ -134,6 +134,35 @@ class ChannelReporter:
         await self._send(msg)
         logger.info(f"✓ Rejection report sent | filter={filter_name} | reason={reason}")
 
+    async def report_raw_signal(self, signal: dict):
+        """
+        Forward every parsed signal to the test channel WITHOUT any filters.
+        Called immediately after parsing in TelegramListener so that all
+        incoming signals are visible regardless of filter outcome.
+        """
+        source_name = signal.get("source_channel_name",
+                                 f"chat:{signal.get('telegram_chat_id', '؟')}")
+        symbol      = signal.get("symbol", "؟")
+        side        = "BUY 📈" if signal.get("buy") else "SELL 📉"
+        entry       = signal.get("entry_price", 0)
+        sl          = signal.get("stop_loss",   0)
+        tp          = signal.get("take_profit", 0)
+        raw_text    = signal.get("raw_message", "")[:300]
+        fmt         = signal.get("format_type", "")
+
+        msg = (
+            f"📡 **إشارة واردة (بدون فلاتر)**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📢 **المصدر:** `{source_name}`\n"
+            f"📊 **الزوج:** `{symbol}` | {side}\n"
+            f"💰 **الدخول:** `{entry:.5g}` | SL: `{sl:.5g}` | TP: `{tp:.5g}`\n"
+            f"🗂 **الصيغة:** `{fmt}`\n"
+            f"📝 **النص:**\n```\n{raw_text}\n```\n"
+            f"🕐 {self._now()}"
+        )
+        await self._send(msg)
+        logger.info("✓ Raw signal forwarded to test channel")
+
     async def report_heartbeat(self, balance: float, equity: float):
         msg = (
             f"💓 **Heartbeat**\n"
