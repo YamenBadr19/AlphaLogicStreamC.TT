@@ -47,7 +47,7 @@ def heartbeat_status() -> dict:
 
 def audit_summary(last_n: int = 10) -> dict:
     if not AUDIT_LOG_FILE.exists():
-        return {"total": 0, "executed": 0, "recent": []}
+        return {"total": 0, "executed": 0, "stale": 0, "recent": []}
     lines   = AUDIT_LOG_FILE.read_text(encoding="utf-8").strip().splitlines()
     records = []
     for line in lines[-200:]:
