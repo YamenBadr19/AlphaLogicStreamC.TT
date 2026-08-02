@@ -3,6 +3,10 @@ git_utils.py — GitHub Auto-Update via REST API
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 يرفع الملفات إلى GitHub مباشرة عبر GitHub REST API
 بدلاً من git CLI — يعمل في أي بيئة بدون قيود.
+
+المتطلبات:
+  GITHUB_TOKEN  — Personal Access Token (repo scope) في Replit Secrets
+  GITHUB_REPO   — اسم المستودع (يُقرأ من env، القيمة الافتراضية: YamenBadr19/FlatWavyAccounting1)
 """
 
 import os
@@ -14,16 +18,23 @@ from pathlib import Path
 
 logger = logging.getLogger('git_utils')
 
-GITHUB_TOKEN = os.environ.get('GITHUB_TOKEN', '')
-GITHUB_REPO  = os.environ.get('GITHUB_REPO', 'YamenBadr19/FlatWavyAccounting1')
+GITHUB_REPO   = os.environ.get('GITHUB_REPO', 'YamenBadr19/FlatWavyAccounting1')
 GITHUB_BRANCH = os.environ.get('GITHUB_BRANCH', 'main')
-API_BASE     = "https://api.github.com"
+API_BASE      = "https://api.github.com"
 
-HEADERS = {
-    "Authorization": f"token {GITHUB_TOKEN}",
-    "Accept": "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-}
+
+def _get_headers() -> dict:
+    """Build request headers at call-time so GITHUB_TOKEN is always current."""
+    token = os.environ.get('GITHUB_TOKEN', '')
+    return {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _token_present() -> bool:
+    return bool(os.environ.get('GITHUB_TOKEN', '').strip())
 
 
 async def _get_file_sha(session: aiohttp.ClientSession, path: str) -> str | None:
@@ -36,7 +47,12 @@ async def _get_file_sha(session: aiohttp.ClientSession, path: str) -> str | None
         return None
 
 
-async def _push_file(session: aiohttp.ClientSession, local_path: str, repo_path: str, message: str) -> bool:
+async def _push_file(
+    session: aiohttp.ClientSession,
+    local_path: str,
+    repo_path: str,
+    message: str,
+) -> bool:
     """يرفع ملفاً واحداً إلى GitHub."""
     try:
         with open(local_path, 'rb') as f:
@@ -72,12 +88,12 @@ async def push_files_async(files: dict[str, str], commit_message: str = "تحد�
       files          — قاموس {مسار_محلي: مسار_في_المستودع}
       commit_message — رسالة الـ commit
     """
-    if not GITHUB_TOKEN:
+    if not _token_present():
         return {"success": False, "error": "GITHUB_TOKEN غير موجود في Secrets"}
 
     results = {"success": True, "pushed": [], "failed": []}
 
-    async with aiohttp.ClientSession(headers=HEADERS) as session:
+    async with aiohttp.ClientSession(headers=_get_headers()) as session:
         for local, repo in files.items():
             ok = await _push_file(session, local, repo, commit_message)
             if ok:
@@ -92,27 +108,36 @@ async def push_files_async(files: dict[str, str], commit_message: str = "تحد�
 
 def auto_update_repository(commit_message: str = "تحديث تلقائي من النظام") -> bool:
     """
-    يرفع جميع ملفات python-brain إلى GitHub.
+    يرفع جميع ملفات python-brain وملفات الجذر إلى GitHub.
     يُستدعى بعد أي تعديل على الكود.
     """
-    if not GITHUB_TOKEN:
-        logger.error("GITHUB_TOKEN غير موجود في Secrets")
+    if not _token_present():
+        logger.warning("GITHUB_TOKEN غير موجود في Secrets — تخطي الرفع إلى GitHub")
         return False
 
-    brain_dir = Path(__file__).parent
-    files = {}
+    root_dir   = Path(__file__).parent.parent
+    brain_dir  = Path(__file__).parent
+    files: dict[str, str] = {}
 
+    # ملفات python-brain
     for f in brain_dir.rglob("*.py"):
         if "__pycache__" in str(f):
             continue
-        rel = f.relative_to(brain_dir.parent)
+        rel = f.relative_to(root_dir)
         files[str(f)] = str(rel).replace("\\", "/")
 
+    # ملفات الجذر المهمة
+    for name in ["requirements.txt", "pyproject.toml", "watchdog.py",
+                 "status.py", "README.md", "CHANGELOG.md"]:
+        p = root_dir / name
+        if p.exists():
+            files[str(p)] = name
+
     if not files:
-        logger.warning("لا توجد ملفات Python للرفع")
+        logger.warning("لا توجد ملفات للرفع")
         return False
 
-    logger.info(f"رفع {len(files)} ملف إلى {GITHUB_REPO}...")
+    logger.info(f"رفع {len(files)} ملف إلى {GITHUB_REPO} ({GITHUB_BRANCH})...")
 
     try:
         loop = asyncio.get_event_loop()
@@ -120,27 +145,30 @@ def auto_update_repository(commit_message: str = "تحديث تلقائي من �
             import concurrent.futures
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 future = pool.submit(asyncio.run, push_files_async(files, commit_message))
-                result = future.result(timeout=120)
+                result = future.result(timeout=180)
         else:
             result = loop.run_until_complete(push_files_async(files, commit_message))
     except Exception as e:
         logger.error(f"خطأ في رفع الملفات: {e}")
         return False
 
-    if result["pushed"]:
-        logger.info(f"✅ تم رفع {len(result['pushed'])} ملف إلى GitHub")
-    if result["failed"]:
-        logger.warning(f"⚠️ فشل رفع {len(result['failed'])} ملف")
+    pushed = result.get("pushed", [])
+    failed = result.get("failed", [])
 
-    return result["success"]
+    if pushed:
+        logger.info(f"✅ تم رفع {len(pushed)} ملف إلى GitHub")
+    if failed:
+        logger.warning(f"⚠️ فشل رفع {len(failed)} ملف: {failed}")
+
+    return result.get("success", False)
 
 
 async def get_repo_info() -> dict:
     """يُعيد معلومات المستودع من GitHub."""
-    if not GITHUB_TOKEN:
+    if not _token_present():
         return {"error": "GITHUB_TOKEN غير موجود"}
 
-    async with aiohttp.ClientSession(headers=HEADERS) as session:
+    async with aiohttp.ClientSession(headers=_get_headers()) as session:
         url = f"{API_BASE}/repos/{GITHUB_REPO}"
         async with session.get(url) as r:
             if r.status == 200:
@@ -151,5 +179,22 @@ async def get_repo_info() -> dict:
                     "default_branch": data.get("default_branch"),
                     "last_push":      data.get("pushed_at"),
                     "private":        data.get("private"),
+                    "stars":          data.get("stargazers_count", 0),
                 }
             return {"error": f"HTTP {r.status}"}
+
+
+async def rename_repository(new_name: str) -> dict:
+    """إعادة تسمية المستودع على GitHub."""
+    if not _token_present():
+        return {"success": False, "error": "GITHUB_TOKEN غير موجود"}
+
+    async with aiohttp.ClientSession(headers=_get_headers()) as session:
+        url = f"{API_BASE}/repos/{GITHUB_REPO}"
+        payload = {"name": new_name}
+        async with session.patch(url, json=payload) as r:
+            if r.status == 200:
+                data = await r.json()
+                return {"success": True, "new_full_name": data.get("full_name")}
+            err = await r.text()
+            return {"success": False, "error": f"HTTP {r.status}: {err[:200]}"}

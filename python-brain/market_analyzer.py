@@ -99,6 +99,21 @@ class MarketAnalyzer:
 
         logger.info(f"🔬 تحليل إشارة | {symbol} {side} | من chat={chat_id}")
 
+        # ── تجاوز الفلاتر لقناة الاختبار ────────────────────────────
+        if signal.get("bypass_filters"):
+            logger.info(
+                f"🟣 تجاوز كل الفلاتر | {symbol} {side} | قناة الاختبار"
+            )
+            signal['analyzed_at']      = datetime.now(timezone.utc).isoformat()
+            signal['confluence_level'] = 0
+            await self.validated_queue.put(signal)
+            if self.channel_reporter:
+                try:
+                    await self.channel_reporter.report_bypass_executed(signal)
+                except Exception as e:
+                    logger.error(f"Bypass report failed: {e}")
+            return
+
         # قائمة الفلاتر: كل فلتر يُرجع (passed: bool, reason: str, filter_name: str)
         filters = [
             self._f1_basic,

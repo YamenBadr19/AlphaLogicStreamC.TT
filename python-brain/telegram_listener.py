@@ -291,12 +291,14 @@ class TelegramListener:
             "source_channel_name":  source_name,   # اسم القناة للتقارير
             "reply_to_message_id":  reply_to_id,
             "received_at":          datetime.now(timezone.utc).isoformat(),
+            "bypass_filters":       self._is_test_channel(chat_id),
         }
 
         await self.signal_queue.put(signal_dict)
         logger.info(
             f"→ Queue: {parsed.symbol} {parsed.side} @ {parsed.entry_price} "
             f"[{parsed.format_type}] msg={msg_id}"
+            + (" [BYPASS]" if signal_dict["bypass_filters"] else "")
         )
 
     async def _dispatch_command(self, command: str, position_id: str,
@@ -355,6 +357,12 @@ class TelegramListener:
                 await self.client.send_message(chat_id, text)
             except Exception as e:
                 logger.warning(f"_reply failed: {e}")
+
+    def _is_test_channel(self, chat_id: int) -> bool:
+        """هل هذه رسالة من قناة الاختبار؟ (TEST_CHANNEL_ID)"""
+        import os
+        test_id = int(os.environ.get("TEST_CHANNEL_ID", "0"))
+        return test_id != 0 and chat_id == test_id
 
     def _is_master_chat(self, chat_id: int) -> bool:
         """

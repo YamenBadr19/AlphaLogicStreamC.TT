@@ -134,6 +134,27 @@ class ChannelReporter:
         await self._send(msg)
         logger.info(f"✓ Rejection report sent | filter={filter_name} | reason={reason}")
 
+    async def report_bypass_executed(self, signal: dict):
+        """
+        تأكيد تنفيذ إشارة قادمة من قناة الاختبار — تجاوزت جميع الفلاتر.
+        يُرسَل للقناة فور إحالة الإشارة لقائمة التنفيذ مباشرةً.
+        """
+        symbol   = signal.get("symbol", "؟")
+        side     = "BUY 📈" if signal.get("buy") else "SELL 📉"
+        entry    = signal.get("entry_price", 0)
+        sl       = signal.get("stop_loss",   0)
+        tp       = signal.get("take_profit", 0)
+        msg = (
+            f"🟣 **تنفيذ فوري — بدون قيود**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📊 **الزوج:** `{symbol}` | {side}\n"
+            f"💰 **الدخول:** `{entry:.5g}` | SL: `{sl:.5g}` | TP: `{tp:.5g}`\n"
+            f"✅ الإشارة من قناة الاختبار — تجاوزت الفلاتر مباشرةً\n"
+            f"🕐 {self._now()}"
+        )
+        await self._send(msg)
+        logger.info("✓ Bypass execution confirmation sent")
+
     async def report_heartbeat(self, balance: float, equity: float):
         msg = (
             f"💓 **Heartbeat**\n"
