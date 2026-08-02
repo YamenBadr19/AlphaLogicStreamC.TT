@@ -170,6 +170,9 @@ export async function fetchAccounts(): Promise<RawCtraderAccount[]> {
 export async function fetchPositions(
   accountId: string,
 ): Promise<RawCtraderPosition[]> {
+  if (!/^\d+$/.test(accountId)) {
+    throw new CtraderApiError(400, `Invalid accountId: ${accountId}`);
+  }
   const data = await ctraderFetch<{ data: RawCtraderPosition[] }>(
     `/tradingaccounts/${accountId}/positions`,
   );
@@ -181,6 +184,9 @@ export async function fetchDeals(
   from?: number,
   to?: number,
 ): Promise<RawCtraderDeal[]> {
+  if (!/^\d+$/.test(accountId)) {
+    throw new CtraderApiError(400, `Invalid accountId: ${accountId}`);
+  }
   const params = new URLSearchParams();
   if (from != null) params.set("from", String(from));
   if (to != null) params.set("to", String(to));
