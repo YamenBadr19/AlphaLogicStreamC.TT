@@ -1,70 +1,84 @@
 """
 find_folders.py — Discover Telegram Folder & Channel IDs
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Run this once to find the numeric IDs you need for config.py.
+Run this once to find the numeric IDs you need for SIGNALS_FOLDER_ID / NEWS_FOLDER_ID.
 
-Usage:
-    python find_folders.py
+Usage (from project root):
+    python python-brain/find_folders.py
 
-Output:
-    Lists all dialogs (channels, groups, users) with their IDs and titles.
-    Copy the IDs for your Signals and News folders into config.py.
+Requires TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_PHONE in environment / .env
 """
 
 import asyncio
+import os
 import sys
 from telethon import TelegramClient
+from telethon.sessions import StringSession
 from telethon.tl.functions.messages import GetDialogFiltersRequest
 
-try:
-    from config import TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_PHONE, SESSION_NAME
-except ImportError:
-    print("config.py not found. Copy config.example.py to config.py first.")
-    sys.exit(1)
+API_ID   = int(os.environ.get("TELEGRAM_API_ID", "0"))
+API_HASH = os.environ.get("TELEGRAM_API_HASH", "")
+PHONE    = os.environ.get("TELEGRAM_PHONE", "")
+SESSION  = os.environ.get("TELEGRAM_STRING_SESSION", "")
 
 
 async def main():
-    client = TelegramClient(SESSION_NAME, TELEGRAM_API_ID, TELEGRAM_API_HASH)
-    await client.start(phone=TELEGRAM_PHONE)
+    if not API_ID or not API_HASH:
+        print("❌ TELEGRAM_API_ID and TELEGRAM_API_HASH must be set in Secrets.")
+        sys.exit(1)
 
-    print("\n" + "=" * 60)
-    print("  TELEGRAM FOLDER FINDER")
-    print("=" * 60)
+    if SESSION:
+        client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+        await client.start()
+    else:
+        client = TelegramClient("find_folders_session", API_ID, API_HASH)
+        await client.start(phone=PHONE)
 
-    # List Telegram folders (Dialog Filters)
-    print("\n📁 YOUR TELEGRAM FOLDERS:")
-    print("-" * 40)
+    print("\n" + "=" * 65)
+    print("  TELEGRAM FOLDER FINDER — Gold Blueprint")
+    print("=" * 65)
+
+    print("\n📁 DIALOG FILTERS (Telegram Folders):")
+    print("-" * 65)
     try:
-        filters = await client(GetDialogFiltersRequest())
-        for f in filters:
+        result = await client(GetDialogFiltersRequest())
+        for f in result.filters:
             if hasattr(f, 'id') and hasattr(f, 'title'):
-                print(f"  Folder ID: {f.id:>12}  |  Title: {f.title}")
+                peers = getattr(f, 'include_peers', [])
+                ids = []
+                for p in peers:
+                    cid = getattr(p, 'channel_id', None) or \
+                          getattr(p, 'chat_id', None) or \
+                          getattr(p, 'user_id', None)
+                    if cid:
+                        ids.append(cid)
+                print(f"  Folder ID: {f.id:>10}  |  Title: {f.title:<30}  |  Chats: {ids[:5]}")
     except Exception as e:
         print(f"  Could not fetch folders: {e}")
 
-    # List all dialogs (channels, groups, users)
-    print("\n📡 YOUR DIALOGS (channels, groups, users):")
-    print("-" * 60)
+    print("\n📡 ALL DIALOGS (channels, groups, users):")
+    print("-" * 65)
+    print(f"  {'ID':>16}  {'Type':<20}  Title")
+    print(f"  {'-'*16}  {'-'*20}  -----")
     count = 0
     async for dialog in client.iter_dialogs():
-        entity = dialog.entity
+        entity    = dialog.entity
         entity_id = getattr(entity, 'id', 'N/A')
-        title     = getattr(entity, 'title', None) or getattr(entity, 'first_name', 'N/A')
+        title     = dialog.title or getattr(entity, 'first_name', 'N/A')
         username  = getattr(entity, 'username', None)
-        kind = type(entity).__name__
-
-        username_str = f" (@{username})" if username else ""
-        print(f"  ID: {entity_id:>15}  |  {kind:<20}  |  {title}{username_str}")
+        kind      = type(entity).__name__.replace('Channel', 'Ch').replace('Chat', 'Grp')
+        u_str     = f" (@{username})" if username else ""
+        print(f"  {str(entity_id):>16}  {kind:<20}  {title}{u_str}")
         count += 1
-        if count >= 100:
-            print("  ... (showing first 100 dialogs)")
+        if count >= 150:
+            print("  ... (showing first 150 dialogs)")
             break
 
-    print("\n" + "=" * 60)
-    print("  Copy the IDs above into config.py:")
-    print("    SIGNALS_FOLDER_ID = <id of your signals channel/folder>")
-    print("    NEWS_FOLDER_ID    = <id of your news channel/folder>")
-    print("=" * 60)
+    print("\n" + "=" * 65)
+    print("  → Add to Replit Secrets:")
+    print("      SIGNALS_FOLDER_ID = <id of signals channel/folder>")
+    print("      NEWS_FOLDER_ID    = <id of news channel/folder>")
+    print("=" * 65 + "\n")
 
     await client.disconnect()
 
