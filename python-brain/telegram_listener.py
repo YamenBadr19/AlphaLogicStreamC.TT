@@ -115,6 +115,18 @@ class TelegramListener:
                 # Wire the live client into channel_reporter now that it's connected
                 if self.channel_reporter:
                     self.channel_reporter.set_client(self.client)
+                    # Fix (telegram_listener.py:L118): boot recovery reads only latest bot state message then reconciles with live cTrader positions.
+                    try:
+                        for _ in range(6):
+                            if self.fix_executor and hasattr(self.fix_executor, "_refresh_reconcile"):
+                                await self.fix_executor._refresh_reconcile()
+                            await asyncio.sleep(1.5)
+                            positions = self.fix_executor.get_positions() if self.fix_executor else []
+                            if positions or _ >= 2:
+                                break
+                        await self.channel_reporter.recover_lightweight_state(self.fix_executor)
+                    except Exception as e:
+                        logger.error(f"Lightweight recovery failed: {e}")
 
                 # Wire client into pause_manager for inline buttons
                 from pause_manager import pause_manager as _pm

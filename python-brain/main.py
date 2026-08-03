@@ -24,12 +24,14 @@ Coroutines running in parallel (11 total):
 """
 
 import asyncio
+import json
 import logging
 import logging.handlers
 import queue
 import sys
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
@@ -85,6 +87,23 @@ if _USE_OPEN_API:
 # Heartbeat file — watchdog checks this to detect hung brain
 HEARTBEAT_FILE     = Path("/tmp/gold_blueprint_heartbeat")
 HEARTBEAT_INTERVAL = 30   # seconds
+MAIN_AUDIT_LOG     = Path("brain_audit.jsonl")
+MAIN_RETRY_BASE    = 5.0
+MAIN_RETRY_MAX     = 60.0
+
+
+def _append_main_audit(event: str, error: str, attempt: int) -> None:
+    try:
+        payload = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "error": error,
+            "attempt": attempt,
+        }
+        with MAIN_AUDIT_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 async def _market_data_sync_loop(market_feed, analyzer):
@@ -175,6 +194,8 @@ async def main():
         fix_executor     = mcp_executor,
         channel_reporter = channel_reporter,
     )
+    # Fix (main.py:L200): load full persisted signal state before execution loop starts.
+    await bridge.bootstrap_recovery()
 
     risk_manager = RiskManager(
         executor         = mcp_executor,
@@ -202,25 +223,35 @@ async def main():
     logger.info(f"  Account:   {os.environ.get('CTRADER_ACCOUNT_ID','?')} (Demo)")
     logger.info("=" * 65)
 
+    retry_delay = MAIN_RETRY_BASE
+    retry_attempt = 0
+    running = True
     try:
-        await asyncio.gather(
-            market_feed.run_forever(),                       # 1.  Live XAUUSD data
-            listener.run_with_reconnect(),                   # 2.  Telegram userbot
-            analyzer.run(),                                  # 3.  5-filter pipeline
-            mcp_executor.run_forever(),                      # 4.  cTrader API keepalive
-            bridge.relay_loop(),                             # 5.  Execution relay
-            be_monitor.run_forever(),                        # 6.  Breakeven monitor
-            risk_manager.run_forever(),                      # 7.  TP1/TP2 + Early BE
-            balance_manager.run_forever(),                   # 8.  Balance polling
-            control_bot.run_forever(),                       # 9.  Status reports
-            _heartbeat_loop(),                               # 10. Watchdog liveness
-            _market_data_sync_loop(market_feed, analyzer),  # 11. Market data → analyzer
-        )
-    except KeyboardInterrupt:
-        logger.info("Shutdown requested")
-    except Exception as e:
-        logger.critical(f"Fatal error: {e}", exc_info=True)
-        sys.exit(1)
+        while running:
+            try:
+                await asyncio.gather(
+                    market_feed.run_forever(),                       # 1.  Live XAUUSD data
+                    listener.run_with_reconnect(),                   # 2.  Telegram userbot
+                    analyzer.run(),                                  # 3.  5-filter pipeline
+                    mcp_executor.run_forever(),                      # 4.  cTrader API keepalive
+                    bridge.relay_loop(),                             # 5.  Execution relay
+                    be_monitor.run_forever(),                        # 6.  Breakeven monitor
+                    risk_manager.run_forever(),                      # 7.  TP1/TP2 + Early BE
+                    balance_manager.run_forever(),                   # 8.  Balance polling
+                    control_bot.run_forever(),                       # 9.  Status reports
+                    _heartbeat_loop(),                               # 10. Watchdog liveness
+                    _market_data_sync_loop(market_feed, analyzer),  # 11. Market data → analyzer
+                )
+            except KeyboardInterrupt:
+                logger.info("Shutdown requested")
+                running = False
+            except Exception as e:
+                retry_attempt += 1
+                # Fix (main.py:L236): audit fatal exceptions then retry with exponential backoff instead of abrupt exit.
+                logger.critical(f"Fatal runtime error: {e}", exc_info=True)
+                _append_main_audit("main_runtime_exception", str(e), retry_attempt)
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, MAIN_RETRY_MAX)
     finally:
         news_feed.stop()
         await listener.stop()
