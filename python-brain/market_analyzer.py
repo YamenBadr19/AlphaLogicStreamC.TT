@@ -34,6 +34,11 @@ RSI_OVERSOLD       = 30     # حد التشبع البيعي — SELL مرفوض
 MIN_RISK_REWARD    = 1.0    # أدنى نسبة مخاطرة/ربح مقبولة
 ATR_SPIKE_MULT     = 2.5    # مضاعف ATR للكشف عن تذبذب غير طبيعي (اسبريد عالٍ)
 ATR_XAUUSD_MAX     = 200.0  # أقصى ATR مقبول لـ XAUUSD (دولار) — فوقه: اسبريد عالٍ
+MARKET_GUARD_MINUTES = 15
+US_MARKET_OPEN_HOUR_UTC   = 13
+US_MARKET_OPEN_MIN_UTC    = 30
+US_MARKET_CLOSE_HOUR_UTC  = 20
+US_MARKET_CLOSE_MIN_UTC   = 0
 
 
 class MarketAnalyzer:
@@ -72,6 +77,23 @@ class MarketAnalyzer:
     def update_market_data(self, data: Dict[str, Any]):
         """تحديث بيانات السوق — يُستدعى كل 5 ثوانٍ من main."""
         self._market_data = data
+
+    @staticmethod
+    def _to_utc(ts_value: Any) -> datetime:
+        if isinstance(ts_value, datetime):
+            if ts_value.tzinfo is None:
+                return ts_value.replace(tzinfo=timezone.utc)
+            return ts_value.astimezone(timezone.utc)
+        if isinstance(ts_value, str):
+            text = ts_value.strip().replace("Z", "+00:00")
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                return datetime.now(timezone.utc)
+            if parsed.tzinfo is None:
+                return parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        return datetime.now(timezone.utc)
 
     # ── الحلقة الرئيسية ───────────────────────────────────────────
 
@@ -119,6 +141,7 @@ class MarketAnalyzer:
             self._f1_basic,
             self._f2_rsi,
             self._f3_news,
+            self._f_market_boundaries,
             self._f4_spread,
             self._f5_risk_reward,
             self._f6_balance,
@@ -140,7 +163,10 @@ class MarketAnalyzer:
                 return
 
         # ✅ جميع الفلاتر اجتازت
-        signal['analyzed_at']     = datetime.now(timezone.utc).isoformat()
+        signal['analyzed_at']      = datetime.now(timezone.utc).isoformat()
+        signal['market_price_utc'] = self._market_data.get('current_price', 0.0)
+        # Fix (market_analyzer.py:L167): normalize incoming signal timestamp to UTC once before downstream comparisons.
+        signal['received_at_utc']  = self._to_utc(signal.get('received_at')).isoformat()
         signal['confluence_level'] = len(filters)
         await self.validated_queue.put(signal)
         logger.info(f"✅ إشارة معتمدة | {symbol} {side} → قائمة التنفيذ")
@@ -255,6 +281,31 @@ class MarketAnalyzer:
             )
 
         return True, "", "spread_filter"
+
+    # ── فلتر حدود افتتاح/إغلاق السوق ──────────────────────────────
+
+    def _f_market_boundaries(self, s: dict) -> Tuple[bool, str, str]:
+        symbol = str(s.get('symbol', 'XAUUSD')).upper()
+        now_utc = self._to_utc(s.get('received_at') or s.get('analyzed_at'))
+        hour = now_utc.hour
+        minute = now_utc.minute
+        current_m = hour * 60 + minute
+
+        open_m  = US_MARKET_OPEN_HOUR_UTC * 60 + US_MARKET_OPEN_MIN_UTC
+        close_m = US_MARKET_CLOSE_HOUR_UTC * 60 + US_MARKET_CLOSE_MIN_UTC
+
+        # Fix (market_analyzer.py:L271): enforce UTC market-boundary guard in first/last 15 minutes around session.
+        if any(k in symbol for k in ("US30", "US500", "SPX", "NAS", "DJ", "AAPL", "TSLA", "NVDA")):
+            in_open_guard  = open_m <= current_m < (open_m + MARKET_GUARD_MINUTES)
+            in_close_guard = (close_m - MARKET_GUARD_MINUTES) <= current_m < close_m
+            if in_open_guard or in_close_guard:
+                return (
+                    False,
+                    f"نافذة حظر السوق (UTC) ±15 دقيقة حول الافتتاح/الإغلاق | الوقت={hour:02d}:{minute:02d}",
+                    "market_boundary_filter"
+                )
+
+        return True, "", "market_boundary_filter"
 
     # ── الفلتر 5: نسبة المخاطرة / الربح ──────────────────────────
 

@@ -13,6 +13,7 @@ Crash loop guard: >{MAX_CRASHES_BEFORE_PAUSE} crashes in {CRASH_WINDOW_SECS}s
 """
 
 import asyncio
+import json
 import logging
 import os
 import signal
@@ -42,6 +43,8 @@ RESTART_BACKOFF_MAX          = 120.0
 MAX_CRASHES_BEFORE_PAUSE     = 5
 CRASH_WINDOW_SECS            = 600
 PAUSE_AFTER_CRASH_LOOP_MINS  = 10
+WATCHDOG_AUDIT_LOG           = Path("watchdog_audit.jsonl")
+SIGNAL_AUDIT_LOG             = Path("signal_audit.jsonl")
 
 TELEGRAM_API_ID         = os.environ.get("TELEGRAM_API_ID", "")
 TELEGRAM_API_HASH       = os.environ.get("TELEGRAM_API_HASH", "")
@@ -64,6 +67,20 @@ async def send_telegram_alert(text: str):
             logger.info("Telegram alert sent to Saved Messages")
     except Exception as e:
         logger.error(f"Telegram alert failed: {e}")
+
+
+def _append_watchdog_audit(event: str, reason: str, restart_count: int) -> None:
+    try:
+        payload = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "reason": reason,
+            "restart_count": restart_count,
+        }
+        with WATCHDOG_AUDIT_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def _alert_text(event: str, restart_count: int, reason: str, uptime_secs: float) -> str:
@@ -154,10 +171,36 @@ class Watchdog:
     def _is_crash_loop(self) -> bool:
         return len(self._crash_times) >= MAX_CRASHES_BEFORE_PAUSE
 
+    def _inspect_signal_recovery_state(self):
+        if not SIGNAL_AUDIT_LOG.exists():
+            return
+        counts = {"pending": 0, "partial_fill": 0, "retry_scheduled": 0}
+        try:
+            with SIGNAL_AUDIT_LOG.open("r", encoding="utf-8") as fh:
+                for raw in fh:
+                    try:
+                        rec = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    status = rec.get("relay_status")
+                    if status in counts:
+                        counts[status] += 1
+        except Exception as e:
+            logger.error(f"Recovery state inspect failed: {e}")
+            return
+        # Fix (watchdog.py:L183): inspect persisted signal state before (re)start so recovery is aware of pending/partial entries.
+        logger.info(
+            "Signal recovery state | pending=%d | partial=%d | retry=%d",
+            counts["pending"],
+            counts["partial_fill"],
+            counts["retry_scheduled"],
+        )
+
     async def _restart(self, reason: str):
         self._record_crash()
         self._restart_count += 1
         uptime = self._brain.uptime_secs()
+        _append_watchdog_audit("restart", reason, self._restart_count)
 
         logger.warning(
             f"Brain restart #{self._restart_count} | Reason: {reason} | "
@@ -192,6 +235,7 @@ class Watchdog:
         self._brain.terminate()
         await asyncio.sleep(self._backoff)
         self._backoff = min(self._backoff * 2, RESTART_BACKOFF_MAX)
+        self._inspect_signal_recovery_state()
         self._brain.start()
 
     async def run(self):
@@ -202,6 +246,7 @@ class Watchdog:
         logger.info(f"  Heartbeat stale: {HEARTBEAT_STALE_SECS}s")
         logger.info("=" * 58)
 
+        self._inspect_signal_recovery_state()
         self._brain.start()
         asyncio.create_task(send_telegram_alert(
             "✅ Gold Blueprint Brain started\n"
@@ -212,27 +257,34 @@ class Watchdog:
         ))
 
         while self._running:
-            await asyncio.sleep(POLL_INTERVAL_SECS)
+            try:
+                await asyncio.sleep(POLL_INTERVAL_SECS)
 
-            if not self._brain.is_alive():
-                code = self._brain.exit_code()
-                await self._restart(f"Process exited (code={code})")
-                continue
+                if not self._brain.is_alive():
+                    code = self._brain.exit_code()
+                    await self._restart(f"Process exited (code={code})")
+                    continue
 
-            if self._brain.is_heartbeat_stale():
-                await self._restart(
-                    f"Heartbeat stale >{HEARTBEAT_STALE_SECS}s — brain appears hung"
+                if self._brain.is_heartbeat_stale():
+                    await self._restart(
+                        f"Heartbeat stale >{HEARTBEAT_STALE_SECS}s — brain appears hung"
+                    )
+                    continue
+
+                if self._backoff > RESTART_BACKOFF_BASE:
+                    self._backoff = max(RESTART_BACKOFF_BASE, self._backoff / 1.5)
+
+                uptime = self._brain.uptime_secs()
+                logger.info(
+                    f"Brain healthy | PID={self._brain._proc.pid} | "
+                    f"Uptime={uptime:.0f}s | Restarts={self._restart_count}"
                 )
-                continue
-
-            if self._backoff > RESTART_BACKOFF_BASE:
-                self._backoff = max(RESTART_BACKOFF_BASE, self._backoff / 1.5)
-
-            uptime = self._brain.uptime_secs()
-            logger.info(
-                f"Brain healthy | PID={self._brain._proc.pid} | "
-                f"Uptime={uptime:.0f}s | Restarts={self._restart_count}"
-            )
+            except Exception as e:
+                # Fix (watchdog.py:L253): audit watchdog exceptions and retry loop with exponential backoff.
+                logger.error(f"Watchdog loop exception: {e}", exc_info=True)
+                _append_watchdog_audit("watchdog_exception", str(e), self._restart_count)
+                await asyncio.sleep(self._backoff)
+                self._backoff = min(self._backoff * 2, RESTART_BACKOFF_MAX)
 
 
 async def _main():
