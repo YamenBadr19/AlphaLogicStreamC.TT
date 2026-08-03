@@ -78,6 +78,8 @@ class Position:
     trailing_stop_price: Optional[float] = None
     timestamp: datetime = None
     channel_id: Optional[int] = None    # معرّف قناة تليجرام التي أرسلت الإشارة
+    signal_id: Optional[str] = None
+    state: str = "OPEN"
 
     def __post_init__(self):
         if self.timestamp is None:
@@ -161,6 +163,7 @@ class CTraderOpenAPI:
         self.account_state: Optional[AccountState] = None
         self._pending: Dict[str, asyncio.Future] = {}  # clientMsgId → Future
         self._bg_tasks: List[asyncio.Task] = []        # tracked background tasks
+        self._pending_open_meta: List[Dict[str, Any]] = []
 
         # Reconcile rate-limiting: avoid sending multiple reconcile requests
         # within a short window when several execution events arrive in bursts.
@@ -185,6 +188,8 @@ class CTraderOpenAPI:
             vol_lots = getattr(signal, 'volume', 0.01)
             sl       = getattr(signal, 'stop_loss', None)
             tp       = getattr(signal, 'take_profit', None)
+            signal_id = getattr(signal, 'signal_id', None)
+            telegram_chat_id = getattr(signal, 'telegram_chat_id', None)
 
             symbol_id = self._symbol_id_for(symbol)
             side      = (ProtoOATradeSide.Value('BUY') if side_str == 'BUY'
@@ -210,6 +215,20 @@ class CTraderOpenAPI:
                 req.takeProfit = int(tp * 100_000)
 
             await self._send(req)
+            self._pending_open_meta.append({
+                "symbol": symbol,
+                "buy": side_str == "BUY",
+                "volume": round(vol_lots, 4),
+                "signal_id": signal_id,
+                "telegram_chat_id": telegram_chat_id,
+                "created_at": datetime.now(timezone.utc),
+            })
+            if self.channel_reporter:
+                # Fix (ctrader_api.py:L222): push/update one active-state message with required IDs immediately after open request.
+                await self.channel_reporter.upsert_active_positions_state(
+                    self.get_positions(),
+                    pending_signals=self._pending_open_meta,
+                )
             logger.info(f"✅ أمر أُرسل بنجاح — بانتظار تأكيد execution event")
             return True
         except Exception as e:
@@ -558,8 +577,10 @@ class CTraderOpenAPI:
     async def _on_reconcile(self, msg: ProtoMessage):
         res = ProtoOAReconcileRes()
         res.ParseFromString(msg.payload)
+        old_positions = dict(self.positions)
         self.positions.clear()
         for pos in res.position:
+            old = old_positions.get(str(pos.positionId))
             p = Position(
                 position_id   = str(pos.positionId),
                 symbol        = str(pos.tradeData.symbolId),
@@ -569,9 +590,57 @@ class CTraderOpenAPI:
                 current_price = pos.price / 100_000,
                 stop_loss     = pos.stopLoss / 100_000 if pos.stopLoss else None,
                 take_profit   = pos.takeProfit / 100_000 if pos.takeProfit else None,
+                channel_id    = old.channel_id if old else None,
+                signal_id     = old.signal_id if old else None,
+                state         = "OPEN",
             )
             self.positions[p.position_id] = p
+        self._attach_pending_metadata()
+
+        closed_ids = set(old_positions.keys()) - set(self.positions.keys())
+        if self.channel_reporter:
+            for pid in closed_ids:
+                old = old_positions.get(pid)
+                if old:
+                    await self.channel_reporter.report_position_closed(
+                        old, old.current_price or old.entry_price, old.profit_loss()
+                    )
+            await self.channel_reporter.upsert_active_positions_state(
+                self.get_positions(),
+                pending_signals=self._pending_open_meta,
+            )
         logger.debug(f"Reconcile: {len(self.positions)} open positions")
+
+    def _attach_pending_metadata(self):
+        if not self._pending_open_meta:
+            return
+        unresolved = []
+        matched_ids: set[str] = set()
+        for meta in self._pending_open_meta:
+            found = None
+            for pos in self.positions.values():
+                if pos.position_id in matched_ids:
+                    continue
+                if pos.signal_id:
+                    continue
+                if str(pos.symbol) != str(self._symbol_id_for(meta.get("symbol", "XAUUSD"))):
+                    continue
+                if bool(pos.buy) != bool(meta.get("buy", True)):
+                    continue
+                if abs(float(pos.volume) - float(meta.get("volume", 0.0))) > 0.001:
+                    continue
+                found = pos
+                break
+            if found:
+                found.channel_id = meta.get("telegram_chat_id")
+                found.signal_id = meta.get("signal_id")
+                found.state = "OPEN"
+                matched_ids.add(found.position_id)
+                if self.channel_reporter:
+                    asyncio.create_task(self.channel_reporter.report_position_opened(found))
+            else:
+                unresolved.append(meta)
+        self._pending_open_meta = unresolved
 
     async def _on_trader_info(self, msg: ProtoMessage):
         res = ProtoOATraderRes()

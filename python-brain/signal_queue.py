@@ -261,10 +261,12 @@ class ExecutionBridge:
                 volume=signal.get('volume', 0.01),
                 stop_loss=signal.get('stop_loss'),
                 take_profit=signal.get('take_profit'),
+                signal_id=signal.get('signal_id'),
+                telegram_chat_id=signal.get('telegram_chat_id'),
             )
             ok = await self.fix_executor.execute_signal(probe)
             if ok:
-                return {"position_id": signal["signal_id"]}
+                return {"position_id": signal["signal_id"], "pending": True}
             return {"error": "execute_signal returned false"}
 
         raise RuntimeError("Executor has no open_position/execute_signal method")
@@ -311,9 +313,10 @@ class ExecutionBridge:
 
                 if isinstance(result, dict) and 'position_id' in result:
                     self._executed += 1
-                    self._seen_executed_ids.add(signal['signal_id'])
+                    if not result.get("pending"):
+                        self._seen_executed_ids.add(signal['signal_id'])
                     signal['relay_ts'] = datetime.now(timezone.utc).isoformat()
-                    signal['relay_status'] = 'executed'
+                    signal['relay_status'] = 'pending' if result.get("pending") else 'executed'
                     signal['position_id'] = result.get('position_id')
                     await self._writer.enqueue(signal)
                     logger.info(f"✓ Signal executed: {result.get('position_id')}")
