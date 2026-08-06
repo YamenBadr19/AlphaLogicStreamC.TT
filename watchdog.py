@@ -19,6 +19,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -34,8 +35,9 @@ logging.basicConfig(
     ],
 )
 
-BRAIN_SCRIPT                 = str(Path(__file__).parent / "python-brain" / "main.py")
-HEARTBEAT_FILE               = Path("/tmp/gold_blueprint_heartbeat")
+PROJECT_ROOT                 = Path(__file__).resolve().parent
+BRAIN_SCRIPT                 = str(PROJECT_ROOT / "python-brain" / "main.py")
+HEARTBEAT_FILE               = Path(tempfile.gettempdir()) / "gold_blueprint_heartbeat"
 POLL_INTERVAL_SECS           = 30
 HEARTBEAT_STALE_SECS         = 120
 RESTART_BACKOFF_BASE         = 5.0
@@ -108,6 +110,7 @@ class BrainProcess:
             HEARTBEAT_FILE.unlink()
         self._proc = subprocess.Popen(
             [sys.executable, BRAIN_SCRIPT],
+            cwd       = PROJECT_ROOT,
             stdout    = subprocess.PIPE,
             stderr    = subprocess.STDOUT,
             bufsize   = 1,

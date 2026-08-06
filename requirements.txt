@@ -1,6 +1,6 @@
 # Gold Blueprint Trading System — Python Dependencies
 # Updated: 2026-08-02
-# Python >= 3.11 required
+# Python 3.11–3.13 required
 #
 # Install: pip install -r requirements.txt
 
@@ -26,3 +26,4 @@ python-dotenv==1.0.1       # .env file support (local dev)
 
 # ── Utilities ─────────────────────────────────────────────
 requests==2.32.3           # Sync HTTP (used by yfinance internally)
+pyngrok==7.2.0             # Optional local cTrader MCP tunnel

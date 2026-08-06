@@ -5,7 +5,7 @@ start_tunnel.py — تشغيل نفق ngrok لربط cTrader بـ Replit
 سيفتح نفقاً آمناً ويطبع الرابط الذي تضعه في Replit Secrets.
 
 الاستخدام:
-  pip install pyngrok requests
+  pip install -r requirements.txt
   python start_tunnel.py
 
 أو مع توكن مباشر:
@@ -17,16 +17,13 @@ import os
 import sys
 import time
 
-def install_pyngrok():
-    import subprocess
-    print("  تثبيت pyngrok...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "pyngrok", "requests", "-q"])
-
 try:
     from pyngrok import ngrok, conf
-except ImportError:
-    install_pyngrok()
-    from pyngrok import ngrok, conf
+except ImportError as error:
+    raise SystemExit(
+        "pyngrok is required. Install dependencies with: "
+        "py -m pip install -r requirements.txt"
+    ) from error
 
 import requests
 

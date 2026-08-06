@@ -23,7 +23,7 @@ git clone https://github.com/YamenBadr19/FlatWavyAccounting1.git
 cd FlatWavyAccounting1
 python3 -m venv venv
 source venv/bin/activate
-pip install -r python-brain/requirements.txt
+pip install -r requirements.txt
 echo "CTRADER_ACCESS_TOKEN=xxx" > .env
 echo "CTRADER_ACCOUNT_ID=yyy" >> .env
 # ... add other variables
@@ -100,7 +100,7 @@ git clone https://github.com/YamenBadr19/FlatWavyAccounting1.git
 cd FlatWavyAccounting1
 python3 -m venv venv
 source venv/bin/activate
-pip install -r python-brain/requirements.txt
+pip install -r requirements.txt
 
 # Create .env
 echo "CTRADER_ACCESS_TOKEN=xxx" > .env
@@ -209,7 +209,7 @@ gcloud run logs read flatwavy-trading-bot
 git clone https://github.com/YamenBadr19/FlatWavyAccounting1.git
 cd FlatWavyAccounting1
 mkvirtualenv --python=/usr/bin/python3.10 flatwavy
-pip install -r python-brain/requirements.txt
+pip install -r requirements.txt
 
 # 4. Create .env
 echo "CTRADER_ACCESS_TOKEN=xxx" > .env

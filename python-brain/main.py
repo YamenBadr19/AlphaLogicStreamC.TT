@@ -30,6 +30,7 @@ import logging.handlers
 import queue
 import sys
 import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,7 +86,7 @@ if _USE_OPEN_API:
     from ctrader_api import CTraderOpenAPI
 
 # Heartbeat file — watchdog checks this to detect hung brain
-HEARTBEAT_FILE     = Path("/tmp/gold_blueprint_heartbeat")
+HEARTBEAT_FILE     = Path(tempfile.gettempdir()) / "gold_blueprint_heartbeat"
 HEARTBEAT_INTERVAL = 30   # seconds
 MAIN_AUDIT_LOG     = Path("brain_audit.jsonl")
 MAIN_RETRY_BASE    = 5.0

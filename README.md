@@ -78,6 +78,30 @@ Side modules running in parallel:
 | `CTRADER_MODE` | `demo` (default) or `live` |
 | `GITHUB_TOKEN` | Auto-push to GitHub |
 
+### Windows setup
+
+Install Python 3.11–3.13 from [python.org](https://www.python.org/downloads/windows/)
+and select **Add Python to PATH**. From PowerShell in the repository root:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+py -m pip install --upgrade pip
+py -m pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+Fill in `.env` with the required values below, then run the bot and its status
+tool with the virtual environment active:
+
+```powershell
+py watchdog.py
+py status.py
+```
+
+The watchdog, brain, and status tool share a heartbeat file in the Windows
+temporary directory, so no Unix `/tmp` directory or shell commands are needed.
+
 ### 2. Generate Telegram Session (one time)
 
 ```bash

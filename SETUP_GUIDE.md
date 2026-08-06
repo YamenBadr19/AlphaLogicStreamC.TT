@@ -54,7 +54,7 @@ python3 -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install requirements
-pip install -r python-brain/requirements.txt
+pip install -r requirements.txt
 
 # Install optional TA-Lib (for advanced indicators)
 pip install ta-lib  # Might require special setup on Windows
@@ -66,7 +66,7 @@ pip install ta-lib  # Might require special setup on Windows
 conda create -n flatwavy python=3.10
 conda activate flatwavy
 conda install -c conda-forge ta-lib
-pip install -r python-brain/requirements.txt
+pip install -r requirements.txt
 ```
 
 #### Option C: Using Docker (Recommended for consistency)
@@ -211,7 +211,7 @@ cd FlatWavyAccounting1
 python3 -m venv venv
 source venv/bin/activate
 pip install --upgrade pip
-pip install -r python-brain/requirements.txt
+pip install -r requirements.txt
 ```
 
 #### Step 3: Configure Environment
@@ -320,7 +320,7 @@ gcloud run deploy flatwavy-trading-bot \
 git clone https://github.com/YamenBadr19/FlatWavyAccounting1.git
 cd FlatWavyAccounting1
 mkvirtualenv --python=/usr/bin/python3.10 flatwavy
-pip install -r python-brain/requirements.txt
+pip install -r requirements.txt
 
 # 4. Create .env file
 echo "CTRADER_ACCESS_TOKEN=xxx" > .env

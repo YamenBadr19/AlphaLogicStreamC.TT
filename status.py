@@ -15,12 +15,12 @@ import argparse
 import asyncio
 import json
 import os
-import sys
+import tempfile
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 
-HEARTBEAT_FILE = Path("/tmp/gold_blueprint_heartbeat")
+HEARTBEAT_FILE = Path(tempfile.gettempdir()) / "gold_blueprint_heartbeat"
 AUDIT_LOG_FILE = Path("signal_audit.jsonl")
 BOT_LOG_FILE   = Path("gold_blueprint.log")
 WATCHDOG_LOG   = Path("watchdog.log")

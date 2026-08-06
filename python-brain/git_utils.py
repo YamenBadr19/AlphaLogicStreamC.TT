@@ -18,8 +18,8 @@ from pathlib import Path
 
 logger = logging.getLogger('git_utils')
 
-GITHUB_REPO   = os.environ.get('GITHUB_REPO', 'YamenBadr19/FlatWavyAccounting1')
-GITHUB_BRANCH = os.environ.get('GITHUB_BRANCH', 'main')
+GITHUB_REPO   = os.environ.get('GITHUB_REPO', 'YamenBadr19/AlphaLogicStreamC.TT')
+GITHUB_BRANCH = os.environ.get('GITHUB_BRANCH', 'feature/ctrader-open-api')
 API_BASE      = "https://api.github.com"
 
 
