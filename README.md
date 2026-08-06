@@ -80,8 +80,11 @@ Side modules running in parallel:
 
 ### Windows setup
 
-Install Python 3.11–3.13 from [python.org](https://www.python.org/downloads/windows/)
-and select **Add Python to PATH**. From PowerShell in the repository root:
+The complete PowerShell guide, environment-variable reference, Telegram setup,
+monitoring commands, and troubleshooting steps are in
+[docs/WINDOWS_SETUP.md](docs/WINDOWS_SETUP.md). Install Python 3.11–3.13 from
+[python.org](https://www.python.org/downloads/windows/) and select **Add Python
+to PATH**. From PowerShell in the repository root:
 
 ```powershell
 py -3.11 -m venv .venv

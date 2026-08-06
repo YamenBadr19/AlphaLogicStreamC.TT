@@ -99,10 +99,15 @@ SIGNALS_FOLDER_ID=0             # 0 = استقبال من كل المحادثا�
 ## تشغيل البوت
 
 ```bash
-cd python-brain
-pip install -r requirements.txt
-python main.py
+cd ..
+py -m pip install -r requirements.txt
+py watchdog.py
 ```
+
+في Windows، شغّل هذه الأوامر من جذر المستودع بعد تفعيل البيئة الافتراضية.
+راجع [دليل Windows](../docs/WINDOWS_SETUP.md) للإعداد الكامل. لا تشغّل
+`main.py` مباشرة في الإنتاج لأنه يتجاوز الإشراف والاسترداد في
+`watchdog.py`.
 
 ---
 

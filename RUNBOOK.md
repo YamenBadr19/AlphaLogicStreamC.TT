@@ -67,56 +67,51 @@ LOG_LEVEL=INFO
 
 ### المتطلبات
 
-- Python 3.11 أو أحدث
+- Python 3.11 إلى 3.13
 - اتصال إنترنت مستقر
 - بيانات Telegram API
 - بيانات cTrader Open API
 
 ### الخطوات
 
-```bash
-git clone <repository-url>
-cd AlphaLogicStream
-python -m venv .venv
-```
-
-Linux/macOS:
-
-```bash
-source .venv/bin/activate
-```
-
 Windows PowerShell:
 
 ```powershell
-.venv\Scripts\Activate.ps1
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+py -m pip install --upgrade pip
+py -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-ثبّت المكتبات:
+لإصلاح خطأ سياسة تنفيذ PowerShell، نفّذ مرة واحدة في النافذة الحالية:
 
-```bash
-pip install -r requirements.txt
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
-أنشئ ملف `.env` في جذر المشروع وضع المتغيرات المطلوبة.
+أكمل قيم `.env` كما في [دليل Windows](docs/WINDOWS_SETUP.md)، ثم شغّل
+المشرف بدلاً من تشغيل الـbrain مباشرة:
 
 لتوليد جلسة Telegram:
 
-```bash
-python python-brain/setup_session.py
+```powershell
+py python-brain\setup_session.py
 ```
 
 لاكتشاف قنوات أو مجلدات Telegram:
 
-```bash
-python python-brain/find_folders.py
+```powershell
+py python-brain\find_folders.py
 ```
 
 شغّل البوت:
 
-```bash
-python python-brain/main.py
+```powershell
+py watchdog.py
 ```
+
+للمراقبة من نافذة ثانية: `py status.py --watch`.
 
 ## 4. التشغيل على السحابة
 
@@ -135,7 +130,7 @@ pip install -r requirements.txt
 4. شغّل:
 
 ```bash
-python python-brain/main.py
+python watchdog.py
 ```
 
 ### ملاحظات مهمة للسحابة
