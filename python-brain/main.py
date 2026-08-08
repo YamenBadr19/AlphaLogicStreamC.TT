@@ -30,9 +30,15 @@ import logging.handlers
 import queue
 import sys
 import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from dotenv import load_dotenv
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(REPO_ROOT / ".env")
 
 log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
 
@@ -85,7 +91,7 @@ if _USE_OPEN_API:
     from ctrader_api import CTraderOpenAPI
 
 # Heartbeat file — watchdog checks this to detect hung brain
-HEARTBEAT_FILE     = Path("/tmp/gold_blueprint_heartbeat")
+HEARTBEAT_FILE     = Path(tempfile.gettempdir()) / "gold_blueprint_heartbeat"
 HEARTBEAT_INTERVAL = 30   # seconds
 MAIN_AUDIT_LOG     = Path("brain_audit.jsonl")
 MAIN_RETRY_BASE    = 5.0
@@ -220,6 +226,7 @@ async def main():
     logger.info("             ExecutionBridge | RiskManager | BreakEvenMonitor")
     logger.info("             BalanceManager | ControlBot | Heartbeat")
     logger.info(f"  Broker:    {broker_label}")
+    logger.info("  Weekend gold fallback: XAUUSD/GOLD → PAXGUSD on Sat/Sun")
     logger.info(f"  Account:   {os.environ.get('CTRADER_ACCOUNT_ID','?')} (Demo)")
     logger.info("=" * 65)
 

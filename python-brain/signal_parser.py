@@ -52,6 +52,8 @@ SYMBOL_ALIASES: dict[str, str] = {
     # Gold
     "gold": "XAUUSD", "ذهب": "XAUUSD", "xauusd": "XAUUSD",
     "au": "XAUUSD", "xau": "XAUUSD",
+    "paxgusd": "PAXGUSD", "paxgusdt": "PAXGUSDT",
+    "paxg": "PAXGUSD",
     # Silver
     "silver": "XAGUSD", "فضة": "XAGUSD", "xagusd": "XAGUSD",
     # Oil
@@ -79,7 +81,30 @@ DIRECTION_ALIASES: dict[str, str] = {
 
 def _normalise_symbol(raw: str) -> Optional[str]:
     key = raw.strip().lower()
-    return SYMBOL_ALIASES.get(key, raw.upper() if re.fullmatch(r"[A-Z]{3,8}", raw.upper()) else None)
+    if key in SYMBOL_ALIASES:
+        return SYMBOL_ALIASES[key]
+    if re.fullmatch(r"paxg(?:usdt|usd)?", key):
+        return "PAXGUSD" if key.endswith("usd") or key == "paxg" else "PAXGUSDT"
+    return raw.upper() if re.fullmatch(r"[A-Z]{3,8}", raw.upper()) else None
+
+
+def _find_explicit_symbol(text: str) -> Optional[str]:
+    """Prefer an explicit symbol label such as 'Symbol: PAXGUSD' over generic aliases."""
+    for pattern in (
+        r"\b(?:symbol|pair|الزوج)\b\s*[:：]\s*([A-Za-z]{2,10})",
+        r"\b(?:symbol|pair|الزوج)\b\s*[:：]\s*([A-Za-z]{2,10})",
+    ):
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            symbol = _normalise_symbol(m.group(1))
+            if symbol:
+                return symbol
+
+    for token in re.findall(r"[A-Za-z]{2,10}", text):
+        symbol = _normalise_symbol(token)
+        if symbol in {"PAXGUSD", "PAXGUSDT"}:
+            return symbol
+    return None
 
 
 def _normalise_direction(raw: str) -> Optional[str]:
@@ -240,11 +265,12 @@ def _parse_mixed(text: str) -> Optional[ParsedSignal]:
     text_lower = text.lower()
 
     # Find symbol
-    symbol = None
-    for alias, sym in SYMBOL_ALIASES.items():
-        if alias in text_lower:
-            symbol = sym
-            break
+    symbol = _find_explicit_symbol(text)
+    if not symbol:
+        for alias, sym in SYMBOL_ALIASES.items():
+            if alias in text_lower:
+                symbol = sym
+                break
     if not symbol:
         # Try formal ticker pattern
         m = re.search(r"\b([A-Z]{3,8})\b", text.upper())

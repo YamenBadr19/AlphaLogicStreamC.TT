@@ -9,10 +9,13 @@ New in v5.0:
 """
 
 import asyncio
+import json
 import logging
+import os
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from pathlib import Path
+from typing import Optional, Dict, Any, List
 from asyncio import Queue
 
 from signal_parser import signal_parser, command_parser
@@ -184,6 +187,12 @@ class TelegramListener:
 
         stripped = text.strip().lower()
 
+        # ── 0. أوامر الحالة السريعة ─────────────────────────────────────
+        if stripped in ("/status", "status", "/stats", "stats"):
+            status_text = await self._build_status_message()
+            await self._reply(chat_id, status_text)
+            return
+
         # ── وضع Debug: طباعة تفاصيل التحليل لرسائل التداول ──────────────
         _TRADE_KEYWORDS = ("buy", "sell", "شراء", "بيع", "long", "short",
                            "xauusd", "gold", "ذهب")
@@ -333,6 +342,158 @@ class TelegramListener:
             if self.be_monitor:
                 await self.be_monitor.partial_close_and_breakeven(position_id)
 
+    @staticmethod
+    def _load_rejected_orders_from_audit(path: Optional[Path | str] = None) -> List[Dict[str, Any]]:
+        """Read rejected-order records from the audit log when available."""
+        candidates: List[Path] = []
+        if path is not None:
+            candidates.append(Path(path))
+        else:
+            repo_root = Path(__file__).resolve().parents[1]
+            candidates.extend([
+                Path("signal_audit.jsonl"),
+                repo_root / "signal_audit.jsonl",
+                Path("brain_audit.jsonl"),
+                repo_root / "brain_audit.jsonl",
+            ])
+
+        for candidate in candidates:
+            if not candidate.exists():
+                continue
+            try:
+                rows: List[Dict[str, Any]] = []
+                with candidate.open("r", encoding="utf-8") as handle:
+                    for raw in handle:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if record.get("relay_status") != "rejected":
+                            continue
+                        reason = record.get("rejection_reason") or record.get("error") or "غير محدد"
+                        rows.append({
+                            "ts": record.get("relay_ts") or record.get("received_at") or "",
+                            "symbol": record.get("symbol") or "؟",
+                            "side": record.get("side") or ("BUY" if record.get("buy") else "SELL"),
+                            "reason": str(reason),
+                        })
+                return rows[-10:]
+            except Exception:
+                continue
+        return []
+
+    def _format_position_summary(self, position: Any) -> str:
+        """Render a single position in a compact Telegram-friendly form."""
+        try:
+            symbol = getattr(position, "symbol", None) or getattr(position, "instrument", None) or "?"
+            side = "BUY" if getattr(position, "buy", True) else "SELL"
+            volume = getattr(position, "volume", None) or getattr(position, "lot", None) or "?"
+            entry = getattr(position, "entry_price", None)
+            sl = getattr(position, "stop_loss", None)
+            tp = getattr(position, "take_profit", None)
+            pid = getattr(position, "position_id", None) or getattr(position, "id", None) or "?"
+            if entry is not None:
+                entry_text = f"@ {entry:.5f}"
+            else:
+                entry_text = ""
+            sl_text = f" | SL={sl:.5f}" if sl is not None else ""
+            tp_text = f" | TP={tp:.5f}" if tp is not None else ""
+            return f"{pid} | {symbol} {side} | {volume}L{entry_text}{sl_text}{tp_text}"
+        except Exception:
+            return str(position)
+
+    async def _build_status_message(self) -> str:
+        """Build a detailed /status summary with account, positions and rejections."""
+        from pause_manager import pause_manager
+
+        positions = []
+        try:
+            if self.fix_executor:
+                positions = list(self.fix_executor.get_positions() or [])
+        except Exception:
+            positions = []
+
+        pause_status = "unknown"
+        try:
+            pause_status = pause_manager.status()
+        except Exception:
+            pause_status = "unknown"
+
+        balance = None
+        equity = None
+        free_margin = None
+        used_margin = None
+        account_id = os.environ.get("CTRADER_ACCOUNT_ID", "?")
+        broker_label = "cTrader Open API" if os.environ.get("CTRADER_ACCESS_TOKEN", "").strip() else "cTrader MCP"
+
+        try:
+            if self.fix_executor and getattr(self.fix_executor, "balance_manager", None):
+                state = self.fix_executor.balance_manager.get_state()
+                if state:
+                    balance = float(getattr(state, "balance", 0.0) or 0.0)
+                    equity = float(getattr(state, "equity", 0.0) or 0.0)
+                    free_margin = float(getattr(state, "free_margin", 0.0) or 0.0)
+                    used_margin = float(getattr(state, "used_margin", 0.0) or 0.0)
+        except Exception:
+            balance = None
+            equity = None
+            free_margin = None
+            used_margin = None
+
+        if balance is None and self.fix_executor and hasattr(self.fix_executor, "get_account_state"):
+            try:
+                account_state = self.fix_executor.get_account_state()
+                if account_state is not None:
+                    balance = getattr(account_state, "balance", None)
+                    equity = getattr(account_state, "equity", None)
+                    free_margin = getattr(account_state, "free_margin", None)
+                    used_margin = getattr(account_state, "used_margin", None)
+            except Exception:
+                pass
+
+        def fmt_money(value: Optional[float]) -> str:
+            if value is None:
+                return "—"
+            return f"${value:,.2f}"
+
+        rejected_orders = self._load_rejected_orders_from_audit()
+
+        lines = [
+            "📊 الحالة الحالية",
+            f"• Broker: {broker_label}",
+            f"• Account: {account_id}",
+            f"• الرصيد: {fmt_money(balance)}",
+            f"• حقوق الملكية: {fmt_money(equity)}",
+            f"• Free Margin: {fmt_money(free_margin)}",
+            f"• Used Margin: {fmt_money(used_margin)}",
+            f"• الصفقات المفتوحة: {len(positions)}",
+            f"• حالة الإيقاف: {pause_status}",
+            "• الصفقات المفتوحة:",
+        ]
+
+        if positions:
+            for idx, position in enumerate(positions[:8], 1):
+                lines.append(f"   {idx}. {self._format_position_summary(position)}")
+            if len(positions) > 8:
+                lines.append(f"   ... +{len(positions) - 8} أخرى")
+        else:
+            lines.append("   • لا توجد صفقات مفتوحة")
+
+        lines.append("• الطلبات المرفوضة:")
+        if rejected_orders:
+            for item in rejected_orders[-5:]:
+                ts = str(item.get("ts", "")).replace("T", " ").replace("Z", " UTC")
+                lines.append(
+                    f"   • {ts} | {item.get('symbol', '?')} {item.get('side', '?')} | {item.get('reason', 'غير محدد')}"
+                )
+        else:
+            lines.append("   • لا توجد طلبات مرفوضة مسجلة")
+
+        return "\n".join(lines)
+
     async def _get_chat_name(self, chat_id: int) -> str:
         """
         Return the name/username of a chat, caching results to avoid
@@ -363,10 +524,33 @@ class TelegramListener:
         return name
 
     async def _reply(self, chat_id, text: str):
-        """إرسال رد — يفشل بصمت إذا تعذّر الإرسال."""
-        if self.client and chat_id:
+        """إرسال رد مع تقسيم الرسائل تلقائيًا عند تجاوز حد تيليجرام."""
+        if not self.client or not chat_id or not text:
+            return
+
+        limit = 3900
+        parts = []
+        current = []
+        current_len = 0
+        for line in text.splitlines():
+            candidate = f"{line}\n" if current else line
+            if current_len + len(candidate) <= limit:
+                current.append(line)
+                current_len += len(candidate)
+            else:
+                if current:
+                    parts.append("\n".join(current))
+                current = [line]
+                current_len = len(line)
+        if current:
+            parts.append("\n".join(current))
+
+        if not parts:
+            parts = [text]
+
+        for part in parts:
             try:
-                await self.client.send_message(chat_id, text)
+                await self.client.send_message(chat_id, part)
             except Exception as e:
                 logger.warning(f"_reply failed: {e}")
 

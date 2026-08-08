@@ -69,14 +69,25 @@ class MarketSnapshot:
 class MarketDataFeed:
     """
     Real-time market data feed for XAUUSD and BTCUSD.
-    Updates every 60 seconds.
+    Uses a slower refresh rate and weekend-aware gold fallback.
     """
 
     def __init__(self, symbols: List[str] = None):
         self.symbols = symbols or ["XAUUSD", "BTCUSD"]
         self.snapshots: Dict[str, MarketSnapshot] = {}
         self._running = False
-        logger.info(f"MarketDataFeed initialized | Symbols: {self.symbols}")
+        self.refresh_interval_seconds = 15
+        logger.info(f"MarketDataFeed initialized | Symbols: {self.symbols} | Refresh={self.refresh_interval_seconds}s")
+
+    @staticmethod
+    def resolve_symbol_for_market(symbol: str, weekend: bool = False) -> str:
+        """Map gold symbols to a 24/7 crypto alias during weekends."""
+        import os
+        normalized = (symbol or "").strip().upper()
+        weekend_symbol = (os.environ.get("TRADING_SYMBOL_WEEKEND") or os.environ.get("TRADING_SYMBOL") or "PAXGUSD").strip().upper()
+        if weekend and normalized in {"XAUUSD", "GOLD"}:
+            return weekend_symbol if weekend_symbol else "PAXGUSD"
+        return normalized
 
     @property
     def snapshot(self) -> Optional[MarketSnapshot]:
@@ -84,19 +95,17 @@ class MarketDataFeed:
         return self.snapshots.get("XAUUSD")
 
     async def run_forever(self):
-        """
-        Main loop: fetch and update market data every 60 seconds.
-        """
+        """Main loop: fetch and update market data with a slower cadence."""
         self._running = True
         logger.info("MarketDataFeed started")
 
         while self._running:
             try:
                 await self._update_all_symbols()
-                await asyncio.sleep(60)  # Update every 60 seconds
+                await asyncio.sleep(self.refresh_interval_seconds)
             except Exception as e:
                 logger.error(f"MarketDataFeed error: {e}")
-                await asyncio.sleep(10)
+                await asyncio.sleep(15)
 
     async def _update_all_symbols(self):
         """
@@ -106,9 +115,11 @@ class MarketDataFeed:
             import yfinance as yf
             import numpy as np
 
+            weekend = datetime.now(timezone.utc).weekday() >= 5
             for symbol in self.symbols:
                 try:
-                    await self._fetch_and_calculate(symbol)
+                    resolved_symbol = self.resolve_symbol_for_market(symbol, weekend=weekend)
+                    await self._fetch_and_calculate(resolved_symbol)
                 except Exception as e:
                     logger.warning(f"Failed to update {symbol}: {e}")
 
@@ -197,6 +208,17 @@ class MarketDataFeed:
             upper[i] = m + std_dev * s
             lower[i] = m - std_dev * s
         return upper, mid, lower
+
+    def _get_ticker(self, symbol: str) -> str:
+        """Map internal symbols to Yahoo Finance tickers when possible."""
+        mapping = {
+            "XAUUSD": "GC=F",
+            "GOLD": "GC=F",
+            "BTCUSD": "BTC-USD",
+            "PAXGUSD": "PAXGUSD",
+            "PAXGUSDT": "PAXGUSDT",
+        }
+        return mapping.get(symbol, symbol)
 
     async def _fetch_and_calculate(self, symbol: str):
         """

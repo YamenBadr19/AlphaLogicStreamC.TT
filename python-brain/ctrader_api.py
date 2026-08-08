@@ -36,7 +36,7 @@ CTRADER_MODE        = os.environ.get("CTRADER_MODE", "demo").lower()
 if CTRADER_MODE == "live":
     CTRADER_HOST = "live.ctraderapi.com"
 
-RECONNECT_BASE_DELAY = 2.0
+RECONNECT_BASE_DELAY = 30.0
 RECONNECT_MAX_DELAY  = 60.0
 TRAILING_STOP_ATR_MULTIPLIER   = 1.5
 TRAILING_STOP_MIN_DISTANCE_PIPS = 10
@@ -181,6 +181,13 @@ class CTraderOpenAPI:
                 "❌ cTrader NOT authenticated — لا يمكن إرسال الأمر\n"
                 f"  connected={self._connected} | account={CTRADER_ACCOUNT_ID} | host={CTRADER_HOST}"
             )
+            if self.channel_reporter:
+                try:
+                    asyncio.create_task(self.channel_reporter.report_error(
+                        f"Live order blocked: cTrader not authenticated | host={CTRADER_HOST} | account={CTRADER_ACCOUNT_ID}"
+                    ))
+                except Exception:
+                    pass
             return False
         try:
             symbol   = getattr(signal, 'symbol', 'XAUUSD')
@@ -239,6 +246,13 @@ class CTraderOpenAPI:
                 f"authenticated={self._authenticated} connected={self._connected}",
                 exc_info=True
             )
+            if self.channel_reporter:
+                try:
+                    asyncio.create_task(self.channel_reporter.report_error(
+                        f"Live order failed: {e} | symbol={getattr(signal,'symbol','?')}"
+                    ))
+                except Exception:
+                    pass
             return False
 
     async def close_position(self, position_id: str) -> bool:
@@ -420,8 +434,16 @@ class CTraderOpenAPI:
             await self._send(app_req)
 
             resp = await asyncio.wait_for(self._recv_one(), timeout=10.0)
-            if resp is None or resp.payloadType != ProtoOAApplicationAuthRes().payloadType:
-                err_type = resp.payloadType if resp else "timeout"
+            if resp is None:
+                logger.error("App auth failed (timeout)")
+                return False
+            if resp.payloadType == ProtoOAErrorRes().payloadType:
+                err = ProtoOAErrorRes()
+                err.ParseFromString(resp.payload)
+                logger.error(f"App auth failed: code={err.errorCode} desc={err.description}")
+                return False
+            if resp.payloadType != ProtoOAApplicationAuthRes().payloadType:
+                err_type = resp.payloadType
                 logger.error(f"App auth failed (got payloadType={err_type})")
                 return False
             logger.info("✓ Application authorized")
@@ -433,8 +455,16 @@ class CTraderOpenAPI:
             await self._send(acc_req)
 
             resp2 = await asyncio.wait_for(self._recv_one(), timeout=10.0)
-            if resp2 is None or resp2.payloadType != ProtoOAAccountAuthRes().payloadType:
-                err_type = resp2.payloadType if resp2 else "timeout"
+            if resp2 is None:
+                logger.error("Account auth failed (timeout)")
+                return False
+            if resp2.payloadType == ProtoOAErrorRes().payloadType:
+                err = ProtoOAErrorRes()
+                err.ParseFromString(resp2.payload)
+                logger.error(f"Account auth failed: code={err.errorCode} desc={err.description}")
+                return False
+            if resp2.payloadType != ProtoOAAccountAuthRes().payloadType:
+                err_type = resp2.payloadType
                 logger.error(f"Account auth failed (got payloadType={err_type})")
                 return False
             logger.info(f"✓ Account {CTRADER_ACCOUNT_ID} authorized — READY")
@@ -740,6 +770,8 @@ class CTraderOpenAPI:
         """Map symbol name to cTrader symbol ID (common IDs)."""
         symbol_map = {
             'XAUUSD': 41,
+            'PAXGUSD': 41,
+            'PAXGUSDT': 41,
             'BTCUSD': 2714,
             'EURUSD': 1,
             'GBPUSD': 2,
