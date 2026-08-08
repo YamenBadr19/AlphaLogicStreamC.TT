@@ -201,6 +201,8 @@ class CTraderOpenAPI:
             symbol_id = self._symbol_id_for(symbol)
             side      = (ProtoOATradeSide.Value('BUY') if side_str == 'BUY'
                          else ProtoOATradeSide.Value('SELL'))
+            if symbol.upper() in {'PAXGUSD', 'PAXGUSDT'}:
+                vol_lots = max(float(vol_lots), 1.0)
             volume    = int(vol_lots * 100_000)
 
             logger.info(
@@ -214,6 +216,7 @@ class CTraderOpenAPI:
             req.orderType = ProtoOAOrderType.Value('MARKET')
             req.tradeSide = side
             req.volume    = volume
+            req.isMarketRangeInPips = False
 
             if sl:
                 req.stopLoss         = int(sl * 100_000)
